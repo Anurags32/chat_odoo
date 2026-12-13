@@ -35,7 +35,10 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     _scrollController.addListener(_onScroll);
 
     Future.microtask(() {
-      ref.read(groupMessagesProvider.notifier).loadMessages(widget.group.channelId);
+      if (!mounted) return;
+      ref
+          .read(groupMessagesProvider.notifier)
+          .loadMessages(widget.group.channelId);
     });
   }
 
@@ -71,13 +74,11 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     if (text.isEmpty) return;
 
     _messageController.clear();
-    final reply = _replyingToMessage;
     setState(() => _replyingToMessage = null);
 
-    final success = await ref.read(groupMessagesProvider.notifier).sendMessage(
-          channelId: widget.group.channelId,
-          body: text,
-        );
+    final success = await ref
+        .read(groupMessagesProvider.notifier)
+        .sendMessage(channelId: widget.group.channelId, body: text);
 
     if (success) {
       _scrollToBottom();
@@ -94,7 +95,9 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
   void _sendAttachment(MessageAttachment attachment, {String? caption}) async {
     setState(() => _replyingToMessage = null);
 
-    final success = await ref.read(groupMessagesProvider.notifier).sendMessage(
+    final success = await ref
+        .read(groupMessagesProvider.notifier)
+        .sendMessage(
           channelId: widget.group.channelId,
           body: caption ?? '',
           attachments: [attachment],
@@ -119,7 +122,9 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
   String _formatDateSeparator(DateTime date) {
     final now = DateTime.now();
     if (_isSameDay(date, now)) return 'Today';
-    if (_isSameDay(date, now.subtract(const Duration(days: 1)))) return 'Yesterday';
+    if (_isSameDay(date, now.subtract(const Duration(days: 1)))) {
+      return 'Yesterday';
+    }
     return DateFormat('MMMM d, yyyy').format(date);
   }
 
@@ -128,70 +133,88 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     final messagesState = ref.watch(groupMessagesProvider);
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    final chatMessages = messagesState.messages.map((m) => m.toChatMessageModel()).toList();
+    final chatMessages = messagesState.messages
+        .map((m) => m.toChatMessageModel())
+        .toList();
 
     final filteredMessages = _searchQuery.isEmpty
         ? chatMessages
         : chatMessages
-            .where((m) =>
-                m.cleanBody.toLowerCase().contains(_searchQuery.toLowerCase()))
-            .toList();
+              .where(
+                (m) => m.cleanBody.toLowerCase().contains(
+                  _searchQuery.toLowerCase(),
+                ),
+              )
+              .toList();
 
     // Reverse for reverse: true (index 0 is newest at bottom)
     final reversedMessages = filteredMessages.reversed.toList();
 
-    return Scaffold(
-      backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
-      appBar: _buildAppBar(isDark),
-      body: Stack(
-        children: [
-          Column(
-            children: [
-              Expanded(
-                child: messagesState.isLoading && chatMessages.isEmpty
-                    ? const Center(
-                        child: CircularProgressIndicator(color: AppColors.primary),
-                      )
-                    : filteredMessages.isEmpty
-                        ? EmptyStateWidget(
-                            icon: Icons.group_outlined,
-                            title: _searchQuery.isNotEmpty
-                                ? 'No Messages Found'
-                                : 'No Group Messages Yet',
-                            subtitle: _searchQuery.isNotEmpty
-                                ? 'No messages match "$_searchQuery"'
-                                : 'Send the first message to ${widget.group.name}!',
-                          )
-                        : _buildReverseMessagesList(reversedMessages, isDark),
-              ),
-              ChatInput(
-                controller: _messageController,
-                enabled: !messagesState.isSending,
-                replyingToMessage: _replyingToMessage,
-                onCancelReply: () => setState(() => _replyingToMessage = null),
-                onSend: _sendMessage,
-                onSendAttachment: _sendAttachment,
-              ),
-            ],
-          ),
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) {
+          ref.read(groupMessagesProvider.notifier).clearMessages();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
+        appBar: _buildAppBar(isDark),
+        body: Stack(
+          children: [
+            Column(
+              children: [
+                Expanded(
+                  child: messagesState.isLoading && chatMessages.isEmpty
+                      ? const Center(
+                          child: CircularProgressIndicator(
+                            color: AppColors.primary,
+                          ),
+                        )
+                      : filteredMessages.isEmpty
+                      ? EmptyStateWidget(
+                          icon: Icons.group_outlined,
+                          title: _searchQuery.isNotEmpty
+                              ? 'No Messages Found'
+                              : 'No Group Messages Yet',
+                          subtitle: _searchQuery.isNotEmpty
+                              ? 'No messages match "$_searchQuery"'
+                              : 'Send the first message to ${widget.group.name}!',
+                        )
+                      : _buildReverseMessagesList(reversedMessages, isDark),
+                ),
+                ChatInput(
+                  controller: _messageController,
+                  enabled: !messagesState.isSending,
+                  replyingToMessage: _replyingToMessage,
+                  onCancelReply: () =>
+                      setState(() => _replyingToMessage = null),
+                  onSend: _sendMessage,
+                  onSendAttachment: _sendAttachment,
+                ),
+              ],
+            ),
 
-          if (_showScrollToBottom)
-            Positioned(
-              right: 16,
-              bottom: 80,
-              child: FloatingActionButton.small(
-                heroTag: 'group_scroll_to_bottom_fab',
-                backgroundColor: isDark ? AppColors.darkSurface : Colors.white,
-                elevation: 4,
-                onPressed: _scrollToBottom,
-                child: const Icon(
-                  Icons.keyboard_double_arrow_down_rounded,
-                  color: AppColors.primary,
-                  size: 22,
+            if (_showScrollToBottom)
+              Positioned(
+                right: 16,
+                bottom: 80,
+                child: FloatingActionButton.small(
+                  heroTag: 'group_scroll_to_bottom_fab',
+                  backgroundColor: isDark
+                      ? AppColors.darkSurface
+                      : Colors.white,
+                  elevation: 4,
+                  onPressed: _scrollToBottom,
+                  child: const Icon(
+                    Icons.keyboard_double_arrow_down_rounded,
+                    color: AppColors.primary,
+                    size: 22,
+                  ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -200,7 +223,9 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     if (_isSearching) {
       return AppBar(
         elevation: 0,
-        backgroundColor: isDark ? AppColors.darkSurface : AppColors.lightSurface,
+        backgroundColor: isDark
+            ? AppColors.darkSurface
+            : AppColors.lightSurface,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back_rounded),
           onPressed: () {
@@ -215,7 +240,9 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
           controller: _searchController,
           autofocus: true,
           style: TextStyle(
-            color: isDark ? AppColors.darkTextPrimary : AppColors.lightTextPrimary,
+            color: isDark
+                ? AppColors.darkTextPrimary
+                : AppColors.lightTextPrimary,
             fontSize: 16,
           ),
           decoration: const InputDecoration(
@@ -346,8 +373,9 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
             showDateHeader = true;
           } else {
             try {
-              final olderMsgDate =
-                  DateTime.parse(reversedMessages[index + 1].date);
+              final olderMsgDate = DateTime.parse(
+                reversedMessages[index + 1].date,
+              );
               if (!_isSameDay(msgDate, olderMsgDate)) {
                 showDateHeader = true;
               }
@@ -360,7 +388,10 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
             if (showDateHeader && msgDate != null)
               Container(
                 margin: const EdgeInsets.symmetric(vertical: 12),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 4,
+                ),
                 decoration: BoxDecoration(
                   color: isDark
                       ? AppColors.darkSurfaceElevated

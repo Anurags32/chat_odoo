@@ -46,7 +46,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: isDark ? AppColors.darkSurface : AppColors.lightSurface,
+        backgroundColor: isDark
+            ? AppColors.darkSurface
+            : AppColors.lightSurface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: const Text(
           'Sign Out',
@@ -61,7 +63,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             child: Text(
               'Cancel',
               style: TextStyle(
-                color: isDark ? AppColors.darkTextSecondary : AppColors.lightTextSecondary,
+                color: isDark
+                    ? AppColors.darkTextSecondary
+                    : AppColors.lightTextSecondary,
               ),
             ),
           ),
@@ -151,7 +155,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                         ),
                         child: Center(
                           child: Text(
-                            userName.isNotEmpty ? userName[0].toUpperCase() : 'U',
+                            userName.isNotEmpty
+                                ? userName[0].toUpperCase()
+                                : 'U',
                             style: const TextStyle(
                               fontSize: 38,
                               fontWeight: FontWeight.bold,
@@ -171,10 +177,12 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                             color: _selectedStatus == 'online'
                                 ? AppColors.online
                                 : (_selectedStatus == 'away'
-                                    ? AppColors.away
-                                    : AppColors.offline),
+                                      ? AppColors.away
+                                      : AppColors.offline),
                             border: Border.all(
-                              color: isDark ? AppColors.darkSurface : Colors.white,
+                              color: isDark
+                                  ? AppColors.darkSurface
+                                  : Colors.white,
                               width: 3,
                             ),
                           ),
@@ -188,7 +196,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                     style: TextStyle(
                       fontSize: 22,
                       fontWeight: FontWeight.w700,
-                      color: isDark ? AppColors.darkTextPrimary : AppColors.lightTextPrimary,
+                      color: isDark
+                          ? AppColors.darkTextPrimary
+                          : AppColors.lightTextPrimary,
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -196,27 +206,44 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                     email,
                     style: TextStyle(
                       fontSize: 14,
-                      color: isDark ? AppColors.darkTextSecondary : AppColors.lightTextSecondary,
+                      color: isDark
+                          ? AppColors.darkTextSecondary
+                          : AppColors.lightTextSecondary,
                     ),
                   ),
                   const SizedBox(height: 16),
 
                   // Presence Status Picker
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 4,
+                    ),
                     decoration: BoxDecoration(
-                      color: isDark ? AppColors.darkSurfaceElevated : AppColors.lightSurfaceElevated,
+                      color: isDark
+                          ? AppColors.darkSurfaceElevated
+                          : AppColors.lightSurfaceElevated,
                       borderRadius: BorderRadius.circular(30),
                     ),
                     child: DropdownButtonHideUnderline(
                       child: DropdownButton<String>(
                         value: _selectedStatus,
                         icon: const Icon(Icons.arrow_drop_down_rounded),
-                        dropdownColor: isDark ? AppColors.darkSurface : AppColors.lightSurface,
+                        dropdownColor: isDark
+                            ? AppColors.darkSurface
+                            : AppColors.lightSurface,
                         items: [
-                          _buildStatusMenuItem('online', 'Online', AppColors.online),
+                          _buildStatusMenuItem(
+                            'online',
+                            'Online',
+                            AppColors.online,
+                          ),
                           _buildStatusMenuItem('away', 'Away', AppColors.away),
-                          _buildStatusMenuItem('offline', 'Offline', AppColors.offline),
+                          _buildStatusMenuItem(
+                            'offline',
+                            'Offline',
+                            AppColors.offline,
+                          ),
                         ],
                         onChanged: (val) {
                           if (val != null) {
@@ -297,7 +324,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                   _buildInfoRow(
                     icon: Icons.info_outline_rounded,
                     title: 'App Version',
-                    value: '1.0.0 (Norbit Build)',
+                    value: '1.0.0 (Virupaksh Build)',
                     isDark: isDark,
                   ),
                 ],
@@ -335,7 +362,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   }
 
   DropdownMenuItem<String> _buildStatusMenuItem(
-      String value, String label, Color dotColor) {
+    String value,
+    String label,
+    Color dotColor,
+  ) {
     return DropdownMenuItem<String>(
       value: value,
       child: Row(
@@ -344,10 +374,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
           Container(
             width: 10,
             height: 10,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: dotColor,
-            ),
+            decoration: BoxDecoration(shape: BoxShape.circle, color: dotColor),
           ),
           const SizedBox(width: 8),
           Text(
@@ -368,7 +395,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
           fontSize: 11,
           fontWeight: FontWeight.w700,
           letterSpacing: 1.2,
-          color: isDark ? AppColors.darkTextSecondary : AppColors.lightTextSecondary,
+          color: isDark
+              ? AppColors.darkTextSecondary
+              : AppColors.lightTextSecondary,
         ),
       ),
     );
@@ -400,7 +429,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                 title,
                 style: TextStyle(
                   fontSize: 12,
-                  color: isDark ? AppColors.darkTextSecondary : AppColors.lightTextSecondary,
+                  color: isDark
+                      ? AppColors.darkTextSecondary
+                      : AppColors.lightTextSecondary,
                 ),
               ),
               const SizedBox(height: 2),
@@ -409,7 +440,8 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                 style: TextStyle(
                   fontSize: 14,
                   fontWeight: FontWeight.w600,
-                  color: color ??
+                  color:
+                      color ??
                       (isDark
                           ? AppColors.darkTextPrimary
                           : AppColors.lightTextPrimary),

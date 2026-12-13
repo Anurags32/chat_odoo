@@ -11,7 +11,8 @@ import 'media_viewer/media_preview_dialog.dart';
 class ChatInput extends StatefulWidget {
   final TextEditingController controller;
   final VoidCallback onSend;
-  final Function(MessageAttachment attachment, {String? caption})? onSendAttachment;
+  final Function(MessageAttachment attachment, {String? caption})?
+  onSendAttachment;
   final bool enabled;
   final ChatMessageModel? replyingToMessage;
   final VoidCallback? onCancelReply;
@@ -30,14 +31,14 @@ class ChatInput extends StatefulWidget {
   State<ChatInput> createState() => _ChatInputState();
 }
 
-class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMixin {
+class _ChatInputState extends State<ChatInput>
+    with SingleTickerProviderStateMixin {
   bool _hasText = false;
   bool _showEmojiPicker = false;
   final FocusNode _focusNode = FocusNode();
 
   // Voice recording state
   bool _isRecording = false;
-  bool _isLocked = false;
   int _recordSeconds = 0;
   Timer? _recordTimer;
   double _currentAmplitude = 0.1;
@@ -59,6 +60,9 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
     widget.controller.removeListener(_onTextChanged);
     _recordTimer?.cancel();
     _ampSub?.cancel();
+    if (_isRecording) {
+      VoiceService.instance.cancelRecording();
+    }
     _focusNode.dispose();
     super.dispose();
   }
@@ -91,7 +95,9 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
     widget.controller.value = TextEditingValue(
       text: newText,
       selection: TextSelection.collapsed(
-        offset: (selection.start < 0 ? text.length : selection.start) + emoji.length,
+        offset:
+            (selection.start < 0 ? text.length : selection.start) +
+            emoji.length,
       ),
     );
   }
@@ -117,7 +123,6 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
 
     setState(() {
       _isRecording = true;
-      _isLocked = false;
       _recordSeconds = 0;
     });
 
@@ -138,7 +143,6 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
     final attachment = await VoiceService.instance.stopRecording();
     setState(() {
       _isRecording = false;
-      _isLocked = false;
       _recordSeconds = 0;
     });
 
@@ -153,7 +157,6 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
     await VoiceService.instance.cancelRecording();
     setState(() {
       _isRecording = false;
-      _isLocked = false;
       _recordSeconds = 0;
     });
   }
@@ -161,7 +164,9 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
   // ── Attachment Pickers ───────────────────────────────────────────────────
 
   Future<void> _pickImage(ImageSource source) async {
-    final attachment = await AttachmentService.instance.pickImage(source: source);
+    final attachment = await AttachmentService.instance.pickImage(
+      source: source,
+    );
     if (attachment == null || !mounted) return;
 
     Navigator.of(context).push(
@@ -204,7 +209,9 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
                   height: 4,
                   margin: const EdgeInsets.only(bottom: 20),
                   decoration: BoxDecoration(
-                    color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+                    color: isDark
+                        ? AppColors.darkBorder
+                        : AppColors.lightBorder,
                     borderRadius: BorderRadius.circular(2),
                   ),
                 ),
@@ -248,7 +255,6 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
                       onTap: () {
                         Navigator.pop(ctx);
                         _startRecording();
-                        setState(() => _isLocked = true);
                       },
                       isDark: isDark,
                     ),
@@ -312,13 +318,15 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
     final snippet = clean.isNotEmpty
         ? clean
         : (widget.replyingToMessage!.attachments.isNotEmpty
-            ? widget.replyingToMessage!.attachments.first.filename
-            : 'Attachment');
+              ? widget.replyingToMessage!.attachments.first.filename
+              : 'Attachment');
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       decoration: BoxDecoration(
-        color: isDark ? AppColors.darkSurfaceElevated : AppColors.lightSurfaceElevated,
+        color: isDark
+            ? AppColors.darkSurfaceElevated
+            : AppColors.lightSurfaceElevated,
         border: Border(
           top: BorderSide(
             color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
@@ -358,7 +366,9 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
           ),
           IconButton(
             icon: const Icon(Icons.close_rounded, size: 18),
-            color: isDark ? AppColors.darkTextSecondary : AppColors.lightTextSecondary,
+            color: isDark
+                ? AppColors.darkTextSecondary
+                : AppColors.lightTextSecondary,
             onPressed: widget.onCancelReply,
           ),
         ],
@@ -421,7 +431,10 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
 
         // Cancel trash
         IconButton(
-          icon: const Icon(Icons.delete_outline_rounded, color: Colors.redAccent),
+          icon: const Icon(
+            Icons.delete_outline_rounded,
+            color: Colors.redAccent,
+          ),
           onPressed: _cancelRecording,
         ),
 
@@ -506,8 +519,9 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
                                           : AppColors.lightTextSecondary,
                                       fontSize: 15,
                                     ),
-                                    contentPadding:
-                                        const EdgeInsets.symmetric(vertical: 10),
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      vertical: 10,
+                                    ),
                                     isDense: true,
                                   ),
                                   style: TextStyle(
@@ -528,8 +542,9 @@ class _ChatInputState extends State<ChatInput> with SingleTickerProviderStateMix
                                 color: isDark
                                     ? AppColors.darkTextSecondary
                                     : AppColors.lightTextSecondary,
-                                onPressed:
-                                    widget.enabled ? _showAttachmentMenu : null,
+                                onPressed: widget.enabled
+                                    ? _showAttachmentMenu
+                                    : null,
                               ),
                               if (!_hasText)
                                 IconButton(

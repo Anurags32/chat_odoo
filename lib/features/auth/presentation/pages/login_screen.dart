@@ -43,13 +43,13 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
       curve: Curves.easeIn,
     );
 
-    _slideAnimation = Tween<Offset>(
-      begin: const Offset(0, 0.15),
-      end: Offset.zero,
-    ).animate(CurvedAnimation(
-      parent: _animationController,
-      curve: Curves.easeOutCubic,
-    ));
+    _slideAnimation =
+        Tween<Offset>(begin: const Offset(0, 0.15), end: Offset.zero).animate(
+          CurvedAnimation(
+            parent: _animationController,
+            curve: Curves.easeOutCubic,
+          ),
+        );
 
     _animationController.forward();
     _loadSavedConfig();
@@ -62,10 +62,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     final savedPassword = await StorageService.instance.getSavedPassword();
 
     setState(() {
-      _serverUrlController.text =
-          savedServer ?? ApiConstants.serverUrl;
-      _databaseController.text =
-          savedDb ?? ApiConstants.database;
+      _serverUrlController.text = savedServer ?? ApiConstants.serverUrl;
+      _databaseController.text = savedDb ?? ApiConstants.database;
       if (savedLogin != null) _loginController.text = savedLogin;
       if (savedPassword != null) _passwordController.text = savedPassword;
     });
@@ -84,7 +82,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
   void _onLoginPressed() {
     if (!_formKey.currentState!.validate()) return;
 
-    ref.read(authProvider.notifier).login(
+    ref
+        .read(authProvider.notifier)
+        .login(
           _loginController.text.trim(),
           _passwordController.text,
           serverUrl: _serverUrlController.text.trim(),
@@ -110,7 +110,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
             ),
             backgroundColor: AppColors.error,
             behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
           ),
         );
         ref.read(authProvider.notifier).clearError();
@@ -183,13 +185,16 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
         ),
         const SizedBox(height: 20),
         Text(
-          'Norbit',
+          'Virupaksh IT Solution',
           style: TextStyle(
-            fontSize: 30,
+            fontSize: 26,
             fontWeight: FontWeight.w800,
-            color: isDark ? AppColors.darkTextPrimary : AppColors.lightTextPrimary,
+            color: isDark
+                ? AppColors.darkTextPrimary
+                : AppColors.lightTextPrimary,
             letterSpacing: -0.5,
           ),
+          textAlign: TextAlign.center,
         ),
         const SizedBox(height: 6),
         Text(
@@ -197,7 +202,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
           style: TextStyle(
             fontSize: 14,
             fontWeight: FontWeight.w500,
-            color: isDark ? AppColors.darkTextSecondary : AppColors.lightTextSecondary,
+            color: isDark
+                ? AppColors.darkTextSecondary
+                : AppColors.lightTextSecondary,
           ),
         ),
       ],
@@ -230,7 +237,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
             style: TextStyle(
               fontSize: 20,
               fontWeight: FontWeight.w700,
-              color: isDark ? AppColors.darkTextPrimary : AppColors.lightTextPrimary,
+              color: isDark
+                  ? AppColors.darkTextPrimary
+                  : AppColors.lightTextPrimary,
             ),
           ),
           const SizedBox(height: 4),
@@ -238,7 +247,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
             'Sign in with your Odoo account to continue',
             style: TextStyle(
               fontSize: 13,
-              color: isDark ? AppColors.darkTextSecondary : AppColors.lightTextSecondary,
+              color: isDark
+                  ? AppColors.darkTextSecondary
+                  : AppColors.lightTextSecondary,
             ),
           ),
           const SizedBox(height: 24),
@@ -389,8 +400,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                           height: 24,
                           child: CircularProgressIndicator(
                             strokeWidth: 2.5,
-                            valueColor:
-                                AlwaysStoppedAnimation<Color>(Colors.white),
+                            valueColor: AlwaysStoppedAnimation<Color>(
+                              Colors.white,
+                            ),
                           ),
                         )
                       : const Text(

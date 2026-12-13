@@ -75,7 +75,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                       ),
                       const SizedBox(width: 8),
                       Text(
-                        'Norbit',
+                        'Virupaksh IT Solution',
                         style: TextStyle(
                           fontSize: 18,
                           fontWeight: FontWeight.bold,
@@ -132,8 +132,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                             borderRadius: BorderRadius.circular(28),
                             boxShadow: [
                               BoxShadow(
-                                color: AppColors.primary
-                                    .withValues(alpha: isDark ? 0.3 : 0.15),
+                                color: AppColors.primary.withValues(
+                                  alpha: isDark ? 0.3 : 0.15,
+                                ),
                                 blurRadius: 30,
                                 offset: const Offset(0, 10),
                               ),
@@ -164,8 +165,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                             vertical: 6,
                           ),
                           decoration: BoxDecoration(
-                            color: AppColors.primary
-                                .withValues(alpha: isDark ? 0.2 : 0.1),
+                            color: AppColors.primary.withValues(
+                              alpha: isDark ? 0.2 : 0.1,
+                            ),
                             borderRadius: BorderRadius.circular(20),
                             border: Border.all(
                               color: AppColors.primary.withValues(alpha: 0.3),
@@ -236,8 +238,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                           color: _currentPage == index
                               ? AppColors.primary
                               : (isDark
-                                  ? AppColors.darkBorder
-                                  : AppColors.lightBorder),
+                                    ? AppColors.darkBorder
+                                    : AppColors.lightBorder),
                           borderRadius: BorderRadius.circular(4),
                         ),
                       ),

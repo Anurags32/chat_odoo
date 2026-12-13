@@ -29,6 +29,7 @@ class _VoiceNoteBubbleWidgetState extends State<VoiceNoteBubbleWidget> {
   StreamSubscription? _stateSub;
   StreamSubscription? _posSub;
   StreamSubscription? _durSub;
+  StreamSubscription? _completeSub;
 
   @override
   void initState() {
@@ -42,6 +43,14 @@ class _VoiceNoteBubbleWidgetState extends State<VoiceNoteBubbleWidget> {
     _durSub = _player.onDurationChanged.listen((dur) {
       if (mounted) setState(() => _duration = dur);
     });
+    _completeSub = _player.onPlayerComplete.listen((_) {
+      if (mounted) {
+        setState(() {
+          _position = Duration.zero;
+          _playerState = PlayerState.completed;
+        });
+      }
+    });
   }
 
   @override
@@ -49,6 +58,7 @@ class _VoiceNoteBubbleWidgetState extends State<VoiceNoteBubbleWidget> {
     _stateSub?.cancel();
     _posSub?.cancel();
     _durSub?.cancel();
+    _completeSub?.cancel();
     _player.dispose();
     super.dispose();
   }
@@ -57,6 +67,9 @@ class _VoiceNoteBubbleWidgetState extends State<VoiceNoteBubbleWidget> {
     if (_playerState == PlayerState.playing) {
       await _player.pause();
     } else {
+      if (_playerState == PlayerState.completed) {
+        await _player.seek(Duration.zero);
+      }
       if (widget.attachment.data != null &&
           widget.attachment.data!.isNotEmpty) {
         final clean = widget.attachment.data!.contains(',')

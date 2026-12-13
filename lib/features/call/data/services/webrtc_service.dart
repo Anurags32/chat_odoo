@@ -22,7 +22,7 @@ typedef OnTrackCallback = void Function(MediaStream stream);
 ///  5. logStats() debugging ke liye.
 ///
 /// USE KARNE SE PEHLE:
-///   webRtc.channelId = <discuss.channel ka id>;   // partner id NAHI
+///   webRtc.channelId = `discuss.channel ka id`;   // partner id NAHI
 ///   await webRtc.startLocalStream(callType);
 ///   await webRtc.createPeerConnectionInstance(iceServers);
 class WebRtcService {

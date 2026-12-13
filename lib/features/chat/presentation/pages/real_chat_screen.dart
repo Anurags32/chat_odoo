@@ -43,11 +43,13 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
 
     // Initialize channel and WebSocket connection
     Future.microtask(() async {
+      if (!mounted) return;
       await ref.read(chatApiProvider.notifier).createChannel(
             widget.user.partnerId,
             channelId: widget.user.channelId,
           );
 
+      if (!mounted) return;
       final chatState = ref.read(chatApiProvider);
       if (chatState.channel != null) {
         final lastId = chatState.messages.isNotEmpty
@@ -202,10 +204,17 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
     // Invert list for reverse: true (index 0 is newest, rendered at bottom)
     final reversedMessages = filteredMessages.reversed.toList();
 
-    return Scaffold(
-      backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
-      appBar: _buildAppBar(wsState.status, isDark),
-      body: Stack(
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) {
+          ref.read(chatApiProvider.notifier).clearChat();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
+        appBar: _buildAppBar(wsState.status, isDark),
+        body: Stack(
         children: [
           Column(
             children: [
@@ -313,8 +322,9 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
             ),
         ],
       ),
-    );
-  }
+    ),
+  );
+}
 
   PreferredSizeWidget _buildAppBar(WsStatus wsStatus, bool isDark) {
     if (_isSearching) {

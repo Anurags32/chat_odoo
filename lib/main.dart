@@ -9,7 +9,6 @@ import 'core/router/app_router.dart';
 import 'core/storage/storage_service.dart';
 import 'core/services/notification_service.dart';
 import 'core/network/odoo_bus_service.dart';
-
 import 'features/call/presentation/pages/incoming_call_dialog.dart';
 import 'features/call/data/services/callkit_service.dart';
 import 'features/call/data/services/push_notification_service.dart';
@@ -70,7 +69,7 @@ class _MyAppState extends ConsumerState<MyApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp.router(
-      title: 'Norbit',
+      title: 'Virupaksh IT Solution',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.lightTheme,
       darkTheme: AppTheme.darkTheme,
