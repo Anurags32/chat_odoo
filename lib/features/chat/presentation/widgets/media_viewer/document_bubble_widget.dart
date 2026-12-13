@@ -22,7 +22,9 @@ class DocumentBubbleWidget extends StatefulWidget {
 
 class _DocumentBubbleWidgetState extends State<DocumentBubbleWidget> {
   bool _isDownloading = false;
+  bool _isDownloaded = false;
   double _downloadProgress = 0.0;
+  String? _lastError;
   CancelToken? _cancelToken;
 
   @override
@@ -79,25 +81,53 @@ class _DocumentBubbleWidgetState extends State<DocumentBubbleWidget> {
     }
   }
 
-  Future<void> _openFile() async {
+  Future<void> _openFile({bool forceRedownload = false}) async {
     _cancelToken = CancelToken();
     setState(() {
       _isDownloading = true;
       _downloadProgress = 0.0;
+      _lastError = null;
     });
     try {
-      final result = await AttachmentService.instance.openAttachmentDetailed(
+      final dl = await AttachmentService.instance.downloadAttachment(
         widget.attachment,
         cancelToken: _cancelToken,
+        forceRedownload: forceRedownload,
         onProgress: (p) {
           if (mounted) setState(() => _downloadProgress = p);
         },
       );
-      if (!result.success && mounted) {
+      if (!mounted) return;
+      if (!dl.success || dl.filePath == null) {
+        setState(() => _lastError = dl.error ?? 'Failed to download document.');
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(result.error ?? 'Could not open document'),
+            content: Text(dl.error ?? 'Failed to download document'),
             backgroundColor: AppColors.error,
+            action: SnackBarAction(
+              label: 'Retry',
+              textColor: Colors.white,
+              onPressed: () => _openFile(forceRedownload: true),
+            ),
+          ),
+        );
+        return;
+      }
+
+      setState(() => _isDownloaded = true);
+      final openRes = await AttachmentService.instance.openAttachmentDetailed(
+        widget.attachment.copyWith(localPath: dl.filePath),
+      );
+      if (!openRes.success && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              openRes.error ?? 'No installed app can preview this file format.',
+            ),
+            action: SnackBarAction(
+              label: 'Share',
+              onPressed: _shareFile,
+            ),
           ),
         );
       }
@@ -236,9 +266,20 @@ class _DocumentBubbleWidgetState extends State<DocumentBubbleWidget> {
                             child: Text(
                               isUploading
                                   ? 'Uploading ${(widget.uploadProgress! * 100).round()}%'
-                                  : (widget.attachment.formattedSize.isNotEmpty
-                                        ? widget.attachment.formattedSize
-                                        : 'Tap to open'),
+                                  : _isDownloading
+                                  ? 'Downloading ${(_downloadProgress * 100).round()}%'
+                                  : (_lastError != null
+                                        ? 'Tap to retry'
+                                        : (_isDownloaded
+                                              ? '${widget.attachment.formattedSize.isNotEmpty ? '${widget.attachment.formattedSize} • ' : ''}Ready'
+                                              : (widget
+                                                        .attachment
+                                                        .formattedSize
+                                                        .isNotEmpty
+                                                    ? widget
+                                                          .attachment
+                                                          .formattedSize
+                                                    : 'Tap to open'))),
                               style: TextStyle(
                                 fontSize: 11,
                                 color: widget.isMe
@@ -270,6 +311,21 @@ class _DocumentBubbleWidgetState extends State<DocumentBubbleWidget> {
                       minHeight: 28,
                     ),
                     onPressed: _cancelDownload,
+                  )
+                else if (!isUploading && _lastError != null)
+                  IconButton(
+                    icon: Icon(
+                      Icons.refresh_rounded,
+                      size: 18,
+                      color: widget.isMe ? Colors.amberAccent : AppColors.error,
+                    ),
+                    tooltip: 'Retry download',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 28,
+                      minHeight: 28,
+                    ),
+                    onPressed: () => _openFile(forceRedownload: true),
                   )
                 else if (!isUploading)
                   IconButton(

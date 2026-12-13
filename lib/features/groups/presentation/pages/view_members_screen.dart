@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/widgets/base64_avatar.dart';
+import '../../../../core/widgets/reusable_app_bars.dart';
 import '../../../auth/data/providers/auth_api_provider.dart';
 import '../../../chat/data/providers/conversations_provider.dart';
 import '../../../chat/domain/models/channel_model.dart';
@@ -209,22 +210,11 @@ class _ViewMembersScreenState extends ConsumerState<ViewMembersScreen> {
 
     return Scaffold(
       backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
-      appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('Group Info', style: TextStyle(fontSize: 18)),
-            Text(
-              '${liveGroup.memberCount} members',
-              style: TextStyle(
-                fontSize: 12,
-                color: isDark
-                    ? AppColors.darkTextSecondary
-                    : AppColors.lightTextSecondary,
-              ),
-            ),
-          ],
-        ),
+      appBar: ReusableAppBars.standard(
+        context: context,
+        title: 'Group Info',
+        subtitle: '${liveGroup.memberCount} members',
+        showBackButton: true,
       ),
       body: SafeArea(
         child: SingleChildScrollView(

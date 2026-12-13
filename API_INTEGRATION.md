@@ -1,118 +1,91 @@
 # ODOO API INTEGRATION REFERENCE — Virupaksh IT Solution (`nspl_odoo`)
 
-**Target Backend:** Odoo 18.0 (`discuss.channel`, `mail.message`, `ir.attachment`, `bus.bus`, WebSocket protocol `18.0-7`)  
-**Client Stack:** Flutter / Dart (`Dio` + `AuthInterceptor` + `OdooBusService` WebSocket)
+**Verified Live Backend:** `https://0197-117-204-118-204.ngrok-free.app`  
+**Verified Odoo Version:** Odoo `18.0` (`[18, 0, 0, "final", 0, ""]`, Bus WebSocket `18.0-7`)  
+**Verified Database:** `discuss_app`
 
 ---
 
-## 1. Dual Authentication & Session Architecture
+## 1. Centralized Environment Configuration (`lib/core/config/app_environment.dart`)
 
-The app preserves **100% backward compatibility** with the existing custom Odoo REST `/api/*` module while seamlessly leveraging standard Odoo 18 Discuss JSON-RPC routes and the Odoo Bus WebSocket:
+Base URL and database are configured in **one centralized place** (`AppEnvironmentConfig`) supporting `development`, `staging`, and `production`:
 
-1. **Custom REST Token Login** — `POST /api/login`
-   - Request: `{ "login": "<email>", "password": "<password>", "db": "<db>" }`
-   - Response: `token`, `user_id`, `partner_id`, `name`, `email`, `expires_at`
-   - Stored securely in `FlutterSecureStorage` (Android Keystore / iOS Keychain) — **never** mirrored to plaintext `SharedPreferences`.
-   - Injected as `Authorization: Bearer <token>` by `AuthInterceptor`.
+```bash
+# Development (defaults to https://0197-117-204-118-204.ngrok-free.app, DB discuss_app)
+flutter run --dart-define=APP_ENV=development
 
-2. **Standard Odoo Web Session** — `POST /web/session/authenticate`
-   - Request: JSON-RPC 2.0 `{ "jsonrpc": "2.0", "params": { "db": "<db>", "login": "<email>", "password": "<password>" } }`
-   - Captures `Set-Cookie: session_id=<sid>` into `FlutterSecureStorage`.
-   - Injected as `Cookie: session_id=<sid>` on all HTTP requests, attachment downloads, and the WebSocket handshake.
-   - `StorageService.saveUserData()` preserves the Bearer token's `expiryTime` when updating session metadata.
+# Staging / Production overrides without modifying code
+flutter run --dart-define=APP_ENV=production \
+            --dart-define=ODOO_BASE_URL=https://chat.yourcompany.com \
+            --dart-define=ODOO_DB=production_db
+```
 
-3. **401 / Odoo `SessionExpiredException` Handling (`lib/core/network/auth_interceptor.dart`)**
-   - Detects both HTTP `401 Unauthorized` and JSON-RPC `SessionExpiredException` (`code: 100`).
-   - Uses a single-flight lock (`_refreshCompleter`) to call `AuthApiService.refreshSession()` once and retry the failed request (marked `x-retried` to avoid loops).
-   - If refresh fails (expired/revoked credentials), clears secure session state and broadcasts `SessionEvents.onSessionExpired`, triggering automatic redirect to `/login` in `lib/main.dart`.
-
-4. **Proxy Compatibility**
-   - All HTTP and WebSocket requests include `ngrok-skip-browser-warning: true` so ngrok-hosted Odoo instances return JSON rather than HTML interstitials.
-   - `ApiErrorHandler` safely handles non-JSON HTML error bodies (e.g., Nginx 502/504, ngrok `ERR_NGROK_3200`) without throwing parse exceptions.
+Users can also override the server URL & database dynamically from the Login screen Settings drawer, persisted securely in `StorageService`.
 
 ---
 
-## 2. Preserved Custom `/api/*` Endpoints
+## 2. Authentication & Session Flow
 
-All pre-existing custom Odoo REST endpoints remain intact and operational (`lib/core/network/api_constants.dart`):
+1. **Custom REST Login (`POST /api/login`)** -> returns Bearer access token + `user_id`, `partner_id`, `name`, `expires_at` -> stored exclusively in `FlutterSecureStorage` (Android Keystore / iOS Keychain) and sent via `Authorization: Bearer <token>`.
+2. **Standard Odoo Web Session (`POST /web/session/authenticate`)** -> captures `Set-Cookie: session_id=<sid>` into `FlutterSecureStorage` -> sent via `Cookie: session_id=<sid>` on HTTP and WebSocket connections.
+3. **401 & `SessionExpiredException` Handling (`lib/core/network/auth_interceptor.dart`)** -> single-flight silent refresh + one-time retry; broadcasts `SessionEvents.onSessionExpired` to sign out cleanly and redirect to `/login` when credentials expire.
+4. **Log Security:** `AuthInterceptor` and `DioClient` redact `?access_token=...` -> `?access_token=***`, disable header/body logging, and gate debug output on `kDebugMode && AppEnvironmentConfig.current.enableDebugLogs`.
 
-| Method & Path | Service | Purpose |
+---
+
+## 3. Custom REST `/api/*` Endpoints
+
+| Method & Endpoint | Service / Repository | Request / Behavior |
 |---|---|---|
-| `POST /api/login` | `AuthApiService.login` | Authenticate user and retrieve Bearer token + user/partner IDs |
-| `POST /api/logout` | `AuthApiService.logout` | Invalidate server session (always clears local state even offline) |
-| `POST /api/save_fcm_token` | `AuthApiService` / `PushNotificationService` | Register/update device FCM token for push notifications |
-| `GET /api/chat/users` | `AuthApiService.getUsers` | Fetch authorized Odoo contacts, avatars, `im_status`, last activity |
-| `POST /api/chat/channel` | `ChatApiService.openChannel` | Open or create 1-to-1 `discuss.channel` with target user and load recent messages |
-| `POST /api/chat/send` | `ChatApiService.sendMessage` / `NotificationService.sendDirectReply` | Send text and/or base64 attachment (supports optional `parent_id` for replies & upload progress `onSendProgress`) |
-| `GET /api/chat/groups` | `GroupApiService.getGroups` | List authorized group channels (with offline cache fallback) |
-| `POST /api/chat/group/create` | `GroupApiService.createGroup` | Create group channel (`name`, `member_ids`, optional `description`) |
-| `POST /api/chat/group/messages` | `GroupApiService.getGroupMessages` | Load group channel history (with offline message cache fallback) |
-| `POST /api/chat/group/send` | `GroupApiService.sendGroupMessage` | Send text/attachment to group (supports optional `parent_id` & progress) |
-| `POST /api/chat/group/leave` | `GroupApiService.leaveGroup` | Leave a group channel |
+| `POST /api/login` | `AuthApiService.login` | `{ login, password, db }` -> Bearer token & identity |
+| `POST /api/logout` | `AuthApiService.logout` | Revokes session, disconnects Bus, wipes secure storage & cached attachments |
+| `POST /api/save_fcm_token` | `AuthApiService` / `PushNotificationService` | Syncs device FCM token for push notifications |
+| `GET /api/chat/users` | `AuthApiService.getUsers` | Fetches authorized Odoo contacts, avatars, `im_status` |
+| `POST /api/chat/channel` | `ChatApiService.createChannel` | Opens/creates 1-to-1 `discuss.channel` and loads messages |
+| `POST /api/chat/send` | `ChatApiService.sendMessage` / `NotificationService.sendDirectReply` | Sends text and/or attachments (`parent_id`, upload progress, `CancelToken`) |
+| **`POST /api/chat/message/reaction`** | **`ReactionService` / `ReactionRepository`** | **Exact payload: `{ "message_id": <int>, "content": "<emoji>", "action": "add" \| "remove" }`. Authenticated via Bearer token (live-verified `HTTP 401` JSON on unauth probe). Parses returned `reactions` snapshot or reconciles via optimistic state + Bus.** |
+| `GET /api/chat/groups` | `GroupApiService.getAllGroups` | Lists authorized group channels (with offline cache) |
+| `POST /api/chat/group/create` | `GroupApiService.createGroup` | Creates group channel (`name`, `member_ids`, optional `description`) |
+| `POST /api/chat/group/messages` | `GroupApiService.getGroupMessages` | Loads group messages (with offline cache) |
+| `POST /api/chat/group/send` | `GroupApiService.sendGroupMessage` | Sends group message/attachments (`parent_id`, progress, `CancelToken`) |
+| `POST /api/chat/group/leave` | `GroupApiService.leaveGroup` | Leaves group channel |
 
 ---
 
-## 3. Standard Odoo 18 Discuss JSON-RPC Endpoints (`lib/features/chat/data/services/odoo_discuss_service.dart`)
+## 4. Attachment & Media Retrieval Pattern (`lib/core/network/attachment_url_builder.dart`)
 
-Authenticated via `Cookie: session_id=<sid>`, honoring native Odoo ACLs, record rules, and Bus notifications:
-
-| Endpoint | Method in `OdooDiscussService` | Request Params | Purpose |
-|---|---|---|---|
-| `POST /mail/message/reaction` | `toggleReaction` | `{ message_id, content, action: "add" \| "remove" }` | Add or remove emoji reaction on `mail.message` |
-| `POST /discuss/channel/notify_typing` | `notifyTyping` | `{ channel_id, is_typing }` | Broadcast real-time typing status (debounced 2.5 s) |
-| `POST /discuss/channel/mark_as_read` | `markAsRead` | `{ channel_id, last_message_id, sync: true }` | Mark messages read & emit read receipt (falls back to Odoo 17 `/discuss/channel/set_last_seen_message` on HTTP 404) |
-| `POST /discuss/channel/messages` | `fetchOlderMessages` | `{ channel_id, before, limit }` | Paginate older messages (parses both Odoo 18 normalized Store `data["mail.message"]` + `res.partner`/`ir.attachment` maps and flat lists) |
-| `POST /mail/message/update_content` | `updateMessageContent` | `{ message_id, body, attachment_ids: [] }` | Edit message HTML body (`<p>...</p>`) or soft-delete (`body: ""`) subject to Odoo author/admin permissions |
-| `POST /discuss/channel/set_message_pin` | `setMessagePin` | `{ channel_id, message_id, pinned }` | Pin or unpin a message in a channel |
-| `POST /discuss/channel/mute` | `muteChannel` | `{ channel_id, minutes }` | Mute (`-1` forever) or unmute (`0`) a channel in Odoo |
-| `POST /web/dataset/call_kw/mail.message/toggle_message_starred` | `toggleMessageStar` | `{ model: "mail.message", method: "toggle_message_starred", args: [[messageId]], kwargs: {} }` | Star / unstar important messages |
-| `POST /web/dataset/call_kw/discuss.channel/add_members` | `addGroupMembers` | `{ model: "discuss.channel", method: "add_members", args: [[channelId], partnerIds], kwargs: {} }` | Add partners to an existing group channel |
-
----
-
-## 4. Attachment & Media URLs
-
-| URL Pattern | Used By | Auth & Safety |
-|---|---|---|
-| `GET /web/content/<attachmentId>?download=true` | `AttachmentService.downloadAttachment` | Authenticated via `Cookie` + `Bearer`; validates response is not HTML login page; atomic `.part` write; sanitized filename `<id>_<safeName>`; supports progress callback and `CancelToken` |
-| `GET /web/image/<attachmentId>/<w>x<h>` or `GET /web/content/<attachmentId>` | `AttachmentService.fetchImageBytes`, `ImageBubbleWidget`, `FullScreenImageViewer` | Authenticated Dio binary fetch cached in bounded 60-item LRU memory cache |
-
----
-
-## 5. Preserved WebRTC & Call Signaling Endpoints
-
-Unchanged and preserved for full voice/video call compatibility:
-- `/discuss/channel/ping`
-- `/mail/rtc/*` (handled in `lib/features/call/data/services/odoo_api.dart`)
-- `/webrtc/ice_servers`, `/webrtc/device/register`, `/webrtc/call/start`, `/webrtc/call/accept`, `/webrtc/call/reject`, `/webrtc/call/cancel`, `/webrtc/call/end`, `/webrtc/signal`, `/webrtc/call/history`
-
----
-
-## 6. Real-Time Odoo 18 WebSocket Bus (`lib/core/network/odoo_bus_service.dart`)
-
-- **Endpoint:** `wss://<host>/websocket?version=18.0-7` (or `ws://` for local HTTP dev)
-- **Headers:** `Cookie: session_id=<sid>`, `Origin: <serverUrl>`, `ngrok-skip-browser-warning: true`
-- **Subscribe Frame:**
-  ```json
-  {
-    "event_name": "subscribe",
-    "data": { "channels": ["discuss.channel_12", ...], "last": 42 }
-  }
+- **Primary URL Pattern:**
   ```
-- **Presence Frame:**
-  ```json
-  {
-    "event_name": "update_presence",
-    "data": { "inactivity_period": 0, "im_status_ids_by_model": {} }
-  }
+  {BASE_URL}/web/content/{att.id}?access_token={token}
   ```
-- **Keepalive:** Single `0x00` byte every 50 seconds.
-- **Auto-Reconnect:** Exponential backoff (`2s -> 4s -> 8s ... capped at 30s`), plus immediate reconnect trigger via `connectivity_plus` when network returns and via `WidgetsBindingObserver` on app resume. Emits `onReconnected` to flush any offline Quick Reply queue and refresh active state.
-- **Parsed Inbound Notification Types:**
-  - `discuss.channel/new_message` & `mail.record/insert` -> `incomingMessages` (with full Odoo 18 normalized Store `res.partner` & `ir.attachment` hydration)
-  - `discuss.channel.member/typing_status` -> `typingEvents`
-  - `mail.message/reaction` & `mail.record/insert` (`MessageReactions`) -> `reactionEvents`
-  - `discuss.channel.member/seen` & `discuss.channel.member/fetched` -> `readReceiptEvents`
-  - `mail.message/delete`, `mail.record/insert` (edit/pin/star updates) -> `messageUpdateEvents`
-  - `bus.bus/im_status_updated` & `res.partner` `im_status` -> `presenceEvents`
-  - `mail.record/insert` (`discuss.channel.rtc.session`) & `discuss.channel.rtc.session/peer_notification` -> WebRTC signaling streams (`rtcSessions`, `peerNotifications`)
+  Example:
+  ```
+  https://0197-117-204-118-204.ngrok-free.app/web/content/{att.id}?access_token={token}
+  ```
+- Constructed exclusively via `AttachmentUrlBuilder.buildAttachmentUrl()` / `AttachmentUrlBuilder.resolveAttachmentUrl()`:
+  - Uses actual dynamic `att.id` and `att.accessToken` (parsed from `access_token`/`accessToken`/`token` or embedded URL query param), or active session access token from `FlutterSecureStorage` if no per-attachment token was returned.
+  - Automatic session-cookie fallback to `{BASE_URL}/web/content/{att.id}` when standard Odoo binary auth is used.
+  - Never persists `access_token` in local `SharedPreferences` cache and never logs raw tokens.
+  - See `MEDIA_DOCUMENT_IMPLEMENTATION.md` for full viewer & download pipeline details.
+
+---
+
+## 5. Standard Odoo 18 Discuss JSON-RPC Endpoints (`lib/features/chat/data/services/odoo_discuss_service.dart`)
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /discuss/channel/notify_typing` | Broadcast real-time typing status (debounced) |
+| `POST /discuss/channel/mark_as_read` | Mark channel read & emit read receipt (Odoo 17 `/discuss/channel/set_last_seen_message` 404 fallback) |
+| `POST /discuss/channel/messages` | Infinite-scroll older message pagination (`before`, `limit`) |
+| `POST /mail/message/update_content` | Edit message body or soft-delete (`body: ""`) respecting Odoo permissions |
+| `POST /discuss/channel/set_message_pin` | Pin / unpin messages |
+| `POST /discuss/channel/mute` | Mute / unmute channel |
+| `POST /web/dataset/call_kw/mail.message/toggle_message_starred` | Star / unstar messages |
+| `POST /web/dataset/call_kw/discuss.channel/add_members` | Add members to group channel |
+
+---
+
+## 6. Preserved WebRTC & Odoo Bus WebSocket (`wss://<host>/websocket?version=18.0-7`)
+
+- **WebSocket Bus (`lib/core/network/odoo_bus_service.dart`):** Single shared connection parsing `discuss.channel/new_message`, `mail.record/insert`, `discuss.channel.member/typing_status`, `mail.message/reaction`, `discuss.channel.member/seen`, `discuss.channel.member/fetched`, `mail.message/delete`, `bus.bus/im_status_updated`, and WebRTC `discuss.channel.rtc.session` frames, with 50 s `0x00` keepalive and connectivity-driven auto-reconnect.
+- **WebRTC Signaling (`/mail/rtc/*`, `/webrtc/*`, `/discuss/channel/ping`):** Preserved intact with zero breaking changes.

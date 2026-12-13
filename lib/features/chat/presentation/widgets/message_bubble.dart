@@ -9,6 +9,7 @@ import 'media_viewer/document_bubble_widget.dart';
 import 'media_viewer/image_bubble_widget.dart';
 import 'media_viewer/video_bubble_widget.dart';
 import 'media_viewer/voice_note_bubble_widget.dart';
+import 'reaction_widgets.dart';
 
 class MessageBubble extends StatelessWidget {
   final ChatMessageModel message;
@@ -22,6 +23,7 @@ class MessageBubble extends StatelessWidget {
   final VoidCallback? onPin;
   final VoidCallback? onStar;
   final VoidCallback? onRetry;
+  final VoidCallback? onCancelUpload;
   final VoidCallback? onTapReplyQuote;
   final Function(String emoji)? onReact;
 
@@ -38,6 +40,7 @@ class MessageBubble extends StatelessWidget {
     this.onPin,
     this.onStar,
     this.onRetry,
+    this.onCancelUpload,
     this.onTapReplyQuote,
     this.onReact,
   });
@@ -58,44 +61,15 @@ class MessageBubble extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // Quick Emoji Reactions Row (highlights user's active reactions)
+              // Quick Emoji Reactions Row (all 9 standard emojis with active highlight)
               if (canInteract && onReact != null) ...[
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 12,
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceAround,
-                    children: ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥'].map((
-                      emoji,
-                    ) {
-                      final detail = message.reactionDetails[emoji];
-                      final isSelected =
-                          detail != null &&
-                          detail.hasReacted(currentPartnerId);
-                      return InkWell(
-                        onTap: () {
-                          Navigator.pop(ctx);
-                          onReact?.call(emoji);
-                        },
-                        borderRadius: BorderRadius.circular(20),
-                        child: Container(
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: isSelected
-                                ? AppColors.primary.withValues(alpha: 0.18)
-                                : Colors.transparent,
-                            shape: BoxShape.circle,
-                          ),
-                          child: Text(
-                            emoji,
-                            style: const TextStyle(fontSize: 24),
-                          ),
-                        ),
-                      );
-                    }).toList(),
-                  ),
+                ReactionPickerBar(
+                  reactionDetails: message.reactionDetails,
+                  currentPartnerId: currentPartnerId,
+                  onSelectEmoji: (emoji) {
+                    Navigator.pop(ctx);
+                    onReact?.call(emoji);
+                  },
                 ),
                 const Divider(height: 1),
               ],
@@ -344,31 +318,31 @@ class MessageBubble extends StatelessWidget {
     );
 
     final bubbleRow = Padding(
-      padding: EdgeInsets.only(
-        top: 3,
-        bottom: reactions.isNotEmpty ? 16 : 3,
-      ),
+      padding: const EdgeInsets.symmetric(vertical: 3),
       child: GestureDetector(
         onLongPress: () => _showContextMenu(context),
-        child: Row(
-          mainAxisAlignment: isMe
-              ? MainAxisAlignment.end
-              : MainAxisAlignment.start,
-          crossAxisAlignment: CrossAxisAlignment.end,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: isMe
+              ? CrossAxisAlignment.end
+              : CrossAxisAlignment.start,
           children: [
-            if (!isMe && showSenderName) ...[
-              Base64Avatar(
-                base64String: message.author.avatar,
-                fallbackText: message.author.name,
-                radius: 14,
-              ),
-              const SizedBox(width: 8),
-            ],
-            Flexible(
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Container(
+            Row(
+              mainAxisAlignment: isMe
+                  ? MainAxisAlignment.end
+                  : MainAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                if (!isMe && showSenderName) ...[
+                  Base64Avatar(
+                    base64String: message.author.avatar,
+                    fallbackText: message.author.name,
+                    radius: 14,
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Flexible(
+                  child: Container(
                     constraints: BoxConstraints(maxWidth: maxBubbleWidth),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 13,
@@ -637,6 +611,35 @@ class MessageBubble extends StatelessWidget {
                           ],
                         ),
 
+                        // Inline Cancel Upload button while uploading attachment
+                        if (message.uploadProgress != null &&
+                            message.uploadProgress! < 1.0 &&
+                            onCancelUpload != null) ...[
+                          const SizedBox(height: 4),
+                          GestureDetector(
+                            onTap: onCancelUpload,
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.close_rounded,
+                                  size: 13,
+                                  color: Colors.white70,
+                                ),
+                                SizedBox(width: 4),
+                                Text(
+                                  'Cancel upload',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: Colors.white70,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+
                         // Inline Retry tap bar for failed sends
                         if (message.isFailed && onRetry != null) ...[
                           const SizedBox(height: 4),
@@ -666,58 +669,19 @@ class MessageBubble extends StatelessWidget {
                       ],
                     ),
                   ),
-
-                  // Interactive Reactions Pill (properly spaced via bottom padding above)
-                  if (reactions.isNotEmpty && !message.isDeleted)
-                    Positioned(
-                      bottom: -14,
-                      right: isMe ? 8 : null,
-                      left: isMe ? null : 8,
-                      child: GestureDetector(
-                        onTap: () => _showReactorsSheet(context),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: isDark
-                                ? AppColors.darkSurface
-                                : Colors.white,
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
-                              color: isDark
-                                  ? AppColors.darkBorder
-                                  : AppColors.lightBorder,
-                            ),
-                            boxShadow: const [
-                              BoxShadow(
-                                color: Colors.black12,
-                                blurRadius: 3,
-                                offset: Offset(0, 1),
-                              ),
-                            ],
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: reactions.entries.map((entry) {
-                              return Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 2,
-                                ),
-                                child: Text(
-                                  '${entry.key}${entry.value > 1 ? ' ${entry.value}' : ''}',
-                                  style: const TextStyle(fontSize: 12),
-                                ),
-                              );
-                            }).toList(),
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
+                ),
+              ],
             ),
+            if (reactions.isNotEmpty && !message.isDeleted)
+              MessageReactionsRow(
+                message: message,
+                isMe: isMe,
+                currentPartnerId: currentPartnerId,
+                onTapReaction: onReact != null
+                    ? (emoji) => onReact!.call(emoji)
+                    : (_) => _showReactorsSheet(context),
+                onLongPressReactions: () => _showReactorsSheet(context),
+              ),
           ],
         ),
       ),

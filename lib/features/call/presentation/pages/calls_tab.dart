@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/widgets/empty_state_widget.dart';
+import '../../../../core/widgets/reusable_app_bars.dart';
 import '../../../../core/widgets/skeleton_loader.dart';
 import '../../../auth/data/providers/auth_api_provider.dart';
 import '../../../auth/domain/models/api_user_model.dart';
@@ -195,8 +196,9 @@ class _CallsTabState extends ConsumerState<CallsTab> {
 
     return Scaffold(
       backgroundColor: Colors.transparent,
-      appBar: AppBar(
-        title: const Text('Calls'),
+      appBar: ReusableAppBars.standard(
+        context: context,
+        title: 'Calls',
         actions: [
           IconButton(
             icon: const Icon(Icons.settings_phone_rounded),

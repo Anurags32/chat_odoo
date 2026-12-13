@@ -16,6 +16,31 @@ import '../../features/call/data/models/call_model.dart';
 import '../../features/call/presentation/pages/rtc_connection_screen.dart';
 import '../../features/call/presentation/pages/rtc_debug_log_screen.dart';
 
+class AppNavigation {
+  AppNavigation._();
+
+  /// Safely navigate back without crashing (`GoError: nothing to pop`) or
+  /// unexpectedly exiting the app when launched into a deep route (e.g. from a notification).
+  static void safePop(
+    BuildContext context, {
+    String fallbackRoute = AppRouter.home,
+  }) {
+    final goRouter = GoRouter.maybeOf(context);
+    if (goRouter != null) {
+      if (goRouter.canPop()) {
+        goRouter.pop();
+        return;
+      }
+      goRouter.go(fallbackRoute);
+      return;
+    }
+    final nav = Navigator.maybeOf(context);
+    if (nav != null && nav.canPop()) {
+      nav.pop();
+    }
+  }
+}
+
 class AppRouter {
   static const String splash = '/';
   static const String onboarding = '/onboarding';

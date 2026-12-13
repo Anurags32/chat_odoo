@@ -1,7 +1,9 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:pretty_dio_logger/pretty_dio_logger.dart';
+import '../config/app_environment.dart';
 import 'api_constants.dart';
+import 'attachment_url_builder.dart';
 import 'auth_interceptor.dart';
 
 class DioClient {
@@ -25,9 +27,9 @@ class DioClient {
 
     _dio.interceptors.add(AuthInterceptor());
 
-    // Only log concise HTTP metadata in debug mode — never expose Authorization,
-    // Cookie headers, passwords, or private chat payloads in logs.
-    if (kDebugMode) {
+    // Only log concise HTTP metadata in debug/non-prod mode — never expose
+    // Authorization, Cookie headers, access_token query params, or message payloads.
+    if (kDebugMode && AppEnvironmentConfig.current.enableDebugLogs) {
       _dio.interceptors.add(
         PrettyDioLogger(
           requestHeader: false,
@@ -37,7 +39,9 @@ class DioClient {
           error: true,
           compact: true,
           maxWidth: 90,
-          logPrint: (object) => debugPrint(object.toString()),
+          logPrint: (object) => debugPrint(
+            AttachmentUrlBuilder.redactAccessToken(object.toString()),
+          ),
         ),
       );
     }

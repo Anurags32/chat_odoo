@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/utils/date_time_utils.dart';
+import '../../../../core/widgets/reusable_app_bars.dart';
 import '../../domain/models/channel_model.dart';
 import '../widgets/media_viewer/document_bubble_widget.dart';
 import '../widgets/media_viewer/image_bubble_widget.dart';
@@ -45,23 +46,14 @@ class SharedMediaScreen extends StatelessWidget {
       length: 4,
       child: Scaffold(
         backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
-        appBar: AppBar(
-          title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('Shared Media & Docs', style: TextStyle(fontSize: 17)),
-              Text(
-                title,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: isDark
-                      ? AppColors.darkTextSecondary
-                      : AppColors.lightTextSecondary,
-                ),
-              ),
-            ],
-          ),
+        appBar: ReusableAppBars.standard(
+          context: context,
+          title: 'Shared Media & Docs',
+          subtitle: title,
+          showBackButton: true,
           bottom: TabBar(
+            isScrollable: true,
+            tabAlignment: TabAlignment.start,
             indicatorColor: AppColors.primary,
             labelColor: AppColors.primary,
             unselectedLabelColor: isDark

@@ -79,6 +79,31 @@ class VideoBubbleWidget extends StatelessWidget {
               ),
             ),
 
+            // Top-right Duration badge (when provided by Odoo/metadata)
+            if (attachment.formattedDuration.isNotEmpty)
+              Positioned(
+                right: 8,
+                top: 8,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    attachment.formattedDuration,
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+
             // Center Play / Upload Progress
             if (isUploading)
               SizedBox(

@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/utils/date_time_utils.dart';
 import '../../../../core/widgets/empty_state_widget.dart';
+import '../../../../core/widgets/reusable_app_bars.dart';
 import '../../../../core/widgets/skeleton_loader.dart';
 import '../../../../core/widgets/user_avatar_widget.dart';
 import '../../../auth/data/providers/auth_api_provider.dart';
@@ -170,8 +171,9 @@ class _ContactsTabState extends ConsumerState<ContactsTab> {
 
     return Scaffold(
       backgroundColor: Colors.transparent,
-      appBar: AppBar(
-        title: const Text('Contacts'),
+      appBar: ReusableAppBars.standard(
+        context: context,
+        title: 'Contacts',
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh_rounded),

@@ -1,4 +1,4 @@
-import '../../../../core/network/api_constants.dart';
+import '../../../../core/network/attachment_url_builder.dart';
 import '../../../../core/utils/date_time_utils.dart';
 import '../../../../core/utils/html_utils.dart';
 
@@ -501,6 +501,10 @@ class MessageAttachment {
   final String mimetype;
   final String? data; // Base64 encoded file data
   final String? url;
+  final String? downloadUrl;
+  final String? accessToken;
+  final int? messageId;
+  final int? durationSeconds;
   final String? localPath;
   final int? fileSize;
 
@@ -510,6 +514,10 @@ class MessageAttachment {
     required this.mimetype,
     this.data,
     this.url,
+    this.downloadUrl,
+    this.accessToken,
+    this.messageId,
+    this.durationSeconds,
     this.localPath,
     this.fileSize,
   });
@@ -520,30 +528,26 @@ class MessageAttachment {
     return filename.substring(idx + 1).toLowerCase();
   }
 
-  String? get resolvedDownloadUrl {
-    if (url != null && url!.isNotEmpty) {
-      if (url!.startsWith('http://') || url!.startsWith('https://')) {
-        return url;
-      }
-      return '${ApiConstants.serverUrl}${url!.startsWith('/') ? '' : '/'}$url';
-    }
-    if (id != null && id! > 0) {
-      return ApiConstants.attachmentDownloadUrl(id!);
-    }
-    return null;
+  /// Resolve Odoo content URL using centralized [AttachmentUrlBuilder]:
+  /// `{BASE_URL}/web/content/{att.id}?access_token={token}`.
+  String? resolveUrl({String? fallbackAccessToken, bool download = false}) {
+    return AttachmentUrlBuilder.resolveAttachmentUrl(
+      this,
+      fallbackAccessToken: fallbackAccessToken,
+      download: download,
+    );
   }
 
-  String? get resolvedImageUrl {
-    if (url != null && url!.isNotEmpty) {
-      if (url!.startsWith('http://') || url!.startsWith('https://')) {
-        return url;
-      }
-      return '${ApiConstants.serverUrl}${url!.startsWith('/') ? '' : '/'}$url';
-    }
-    if (id != null && id! > 0) {
-      return ApiConstants.attachmentImageUrl(id!);
-    }
-    return null;
+  String? get resolvedDownloadUrl => resolveUrl(download: true);
+
+  String? get resolvedImageUrl => resolveUrl(download: false);
+
+  String get formattedDuration {
+    final secs = durationSeconds;
+    if (secs == null || secs <= 0) return '';
+    final mins = (secs ~/ 60).toString().padLeft(2, '0');
+    final rem = (secs % 60).toString().padLeft(2, '0');
+    return '$mins:$rem';
   }
 
   bool get isImage =>
@@ -591,6 +595,10 @@ class MessageAttachment {
     String? mimetype,
     String? data,
     String? url,
+    String? downloadUrl,
+    String? accessToken,
+    int? messageId,
+    int? durationSeconds,
     String? localPath,
     int? fileSize,
   }) {
@@ -600,12 +608,36 @@ class MessageAttachment {
       mimetype: mimetype ?? this.mimetype,
       data: data ?? this.data,
       url: url ?? this.url,
+      downloadUrl: downloadUrl ?? this.downloadUrl,
+      accessToken: accessToken ?? this.accessToken,
+      messageId: messageId ?? this.messageId,
+      durationSeconds: durationSeconds ?? this.durationSeconds,
       localPath: localPath ?? this.localPath,
       fileSize: fileSize ?? this.fileSize,
     );
   }
 
+  static String? _cleanToken(dynamic raw) {
+    if (raw == null || raw == false) return null;
+    final s = raw.toString().trim();
+    if (s.isEmpty || s.toLowerCase() == 'false' || s.toLowerCase() == 'null') {
+      return null;
+    }
+    return s;
+  }
+
   factory MessageAttachment.fromJson(Map<String, dynamic> json) {
+    final rawUrl = json['url'] is String ? json['url'] as String : null;
+    final rawDownloadUrl = json['download_url'] is String
+        ? json['download_url'] as String
+        : null;
+    final parsedToken =
+        _cleanToken(json['access_token']) ??
+        _cleanToken(json['accessToken']) ??
+        _cleanToken(json['token']) ??
+        AttachmentUrlBuilder.extractAccessTokenFromUrl(rawDownloadUrl) ??
+        AttachmentUrlBuilder.extractAccessTokenFromUrl(rawUrl);
+
     return MessageAttachment(
       id: (json['id'] is int)
           ? json['id'] as int
@@ -619,7 +651,25 @@ class MessageAttachment {
           json['content_type']?.toString() ??
           'application/octet-stream',
       data: json['data'] is String ? json['data'] as String : null,
-      url: json['url'] is String ? json['url'] as String : null,
+      url: rawUrl,
+      downloadUrl: rawDownloadUrl,
+      accessToken: parsedToken,
+      messageId: (json['message_id'] is int)
+          ? json['message_id'] as int
+          : ((json['res_id'] is int)
+                ? json['res_id'] as int
+                : int.tryParse(
+                    (json['message_id'] ?? json['res_id'])?.toString() ?? '',
+                  )),
+      durationSeconds: (json['duration_seconds'] is int)
+          ? json['duration_seconds'] as int
+          : ((json['duration'] is num)
+                ? (json['duration'] as num).round()
+                : int.tryParse(
+                    (json['duration_seconds'] ?? json['duration'])
+                            ?.toString() ??
+                        '',
+                  )),
       localPath: json['local_path'] is String ? json['local_path'] as String : null,
       fileSize: (json['file_size'] is int)
           ? json['file_size'] as int
@@ -632,12 +682,20 @@ class MessageAttachment {
   }
 
   Map<String, dynamic> toJson() {
+    // Strip any embedded access_token query param before persisting to local cache
+    final sanitizedUrl = url?.split('?').first;
+    final sanitizedDownloadUrl = downloadUrl?.split('?').first;
     return {
       if (id != null) 'id': id,
       'filename': filename,
       'mimetype': mimetype,
       if (data != null) 'data': data,
-      if (url != null) 'url': url,
+      if (sanitizedUrl != null && sanitizedUrl.isNotEmpty) 'url': sanitizedUrl,
+      if (sanitizedDownloadUrl != null && sanitizedDownloadUrl.isNotEmpty)
+        'download_url': sanitizedDownloadUrl,
+      // access_token intentionally omitted from persistent local caches for security
+      if (messageId != null) 'message_id': messageId,
+      if (durationSeconds != null) 'duration_seconds': durationSeconds,
       if (localPath != null) 'local_path': localPath,
       if (fileSize != null) 'file_size': fileSize,
     };

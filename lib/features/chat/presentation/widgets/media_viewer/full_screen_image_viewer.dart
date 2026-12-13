@@ -24,6 +24,7 @@ class FullScreenImageViewer extends StatefulWidget {
 class _FullScreenImageViewerState extends State<FullScreenImageViewer> {
   final TransformationController _transformController =
       TransformationController();
+  Offset? _doubleTapLocalPosition;
   Uint8List? _bytes;
   bool _isLoading = false;
   bool _isDownloading = false;
@@ -60,8 +61,17 @@ class _FullScreenImageViewerState extends State<FullScreenImageViewer> {
   void _handleDoubleTap() {
     if (_transformController.value != Matrix4.identity()) {
       _transformController.value = Matrix4.identity();
+      return;
+    }
+    final pos = _doubleTapLocalPosition;
+    const scale = 2.4;
+    if (pos != null) {
+      final matrix = Matrix4.identity()
+        ..translateByDouble(-pos.dx * (scale - 1), -pos.dy * (scale - 1), 0, 1)
+        ..scaleByDouble(scale, scale, 1.0, 1.0);
+      _transformController.value = matrix;
     } else {
-      _transformController.value = Matrix4.diagonal3Values(2.2, 2.2, 1.0);
+      _transformController.value = Matrix4.diagonal3Values(scale, scale, 1.0);
     }
   }
 
@@ -117,6 +127,8 @@ class _FullScreenImageViewerState extends State<FullScreenImageViewer> {
         errorBuilder: (_, __, ___) => _buildErrorState(),
       );
       content = GestureDetector(
+        onDoubleTapDown: (details) =>
+            _doubleTapLocalPosition = details.localPosition,
         onDoubleTap: _handleDoubleTap,
         child: InteractiveViewer(
           transformationController: _transformController,

@@ -5,8 +5,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nspl_odoo/core/network/dio_client.dart';
 import 'package:nspl_odoo/core/network/odoo_bus_service.dart';
 import 'package:nspl_odoo/features/chat/data/providers/chat_api_provider.dart';
+import 'package:nspl_odoo/features/chat/data/repositories/reaction_repository.dart';
 import 'package:nspl_odoo/features/chat/data/services/chat_api_service.dart';
 import 'package:nspl_odoo/features/chat/data/services/odoo_discuss_service.dart';
+import 'package:nspl_odoo/features/chat/data/services/reaction_service.dart';
 
 class _StubAdapter implements HttpClientAdapter {
   final ResponseBody Function(RequestOptions opts) handler;
@@ -216,8 +218,9 @@ void main() {
       expect(notifier.state.messages.first.cleanBody, 'Right channel');
     });
 
-    test('toggleReaction adds then removes reaction and rolls back on backend failure', () async {
+    test('toggleReaction adds then removes reaction via /api/chat/message/reaction and rolls back on failure', () async {
       bool shouldFail = false;
+      final reactionCalls = <Map<String, dynamic>>[];
       final client = _mockClient((opts) {
         if (opts.path.contains('/chat/channel')) {
           return _okJson({
@@ -237,11 +240,15 @@ void main() {
             },
           });
         }
-        if (shouldFail) {
-          return _okJson({
-            'jsonrpc': '2.0',
-            'error': {'message': 'Permission denied'},
-          });
+        if (opts.path.contains('/chat/message/reaction')) {
+          reactionCalls.add(Map<String, dynamic>.from(opts.data as Map));
+          if (shouldFail) {
+            return _okJson({
+              'status': 'error',
+              'message': 'Permission denied',
+            });
+          }
+          return _okJson({'status': 'success'});
         }
         return _okJson({'jsonrpc': '2.0', 'result': {}});
       });
@@ -249,6 +256,9 @@ void main() {
       final notifier = ChatNotifier(
         ChatApiService(dioClient: client),
         discussService: OdooDiscussService(dioClient: client),
+        reactionRepository: ReactionRepository(
+          service: ReactionService(dioClient: client),
+        ),
       );
       addTearDown(notifier.dispose);
       await notifier.createChannel(20);
@@ -257,11 +267,21 @@ void main() {
       final added = await notifier.toggleReaction(300, '👍');
       expect(added, isTrue);
       expect(notifier.state.messages.first.effectiveReactions['👍'], 1);
+      expect(reactionCalls.last, {
+        'message_id': 300,
+        'content': '👍',
+        'action': 'add',
+      });
 
       // Toggle same emoji again -> removes reaction
       final removed = await notifier.toggleReaction(300, '👍');
       expect(removed, isTrue);
       expect(notifier.state.messages.first.effectiveReactions['👍'], isNull);
+      expect(reactionCalls.last, {
+        'message_id': 300,
+        'content': '👍',
+        'action': 'remove',
+      });
 
       // Backend error -> rolls back cleanly
       shouldFail = true;

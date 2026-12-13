@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import '../../../../core/theme/app_colors.dart';
+import '../../../../core/widgets/reusable_app_bars.dart';
 import '../../data/models/call_model.dart';
 import '../../data/providers/call_provider.dart';
 
@@ -21,16 +22,16 @@ class CallHistoryScreen extends ConsumerWidget {
 
     return Scaffold(
       backgroundColor: const Color(0xFF0F172A),
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: const Text(
-          'Call Logs',
-          style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white),
-        ),
+      appBar: ReusableAppBars.standard(
+        context: context,
+        title: 'Call Logs',
+        showBackButton: true,
+        backgroundColor: const Color(0xFF0F172A),
+        foregroundColor: Colors.white,
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh, color: Colors.white),
+            tooltip: 'Refresh Call Logs',
             onPressed: () {
               ref.invalidate(callHistoryFutureProvider);
             },

@@ -1,25 +1,22 @@
-/// Odoo Discuss WebRTC Call Configuration
+import 'core/config/app_environment.dart';
+
+/// Odoo Discuss & Chat Configuration.
 ///
-/// Configure environment overrides via `--dart-define`:
-///   flutter run --dart-define=ODOO_BASE_URL=https://odoo.yourcompany.com \
+/// Delegates default URL and DB to [AppEnvironmentConfig] so environment
+/// switching (`development`, `staging`, `production`) happens in one place.
+///
+/// Configure overrides via `--dart-define`:
+///   flutter run --dart-define=APP_ENV=production \
+///               --dart-define=ODOO_BASE_URL=https://odoo.yourcompany.com \
 ///               --dart-define=ODOO_DB=production
 ///
 /// Never commit real production credentials in source control.
-library;
-
 class CallConfig {
-  /// Default Base HTTPS URL for Odoo (overridable via --dart-define=ODOO_BASE_URL
-  /// and dynamically via the Login screen Server Settings).
-  static const String defaultBaseUrl = String.fromEnvironment(
-    'ODOO_BASE_URL',
-    defaultValue: 'https://sanitizer-marsupial-delegator.ngrok-free.dev',
-  );
+  /// Active environment-resolved Base HTTPS URL for Odoo.
+  static String get defaultBaseUrl => AppEnvironmentConfig.current.baseUrl;
 
-  /// Default Odoo Database Name (overridable via --dart-define=ODOO_DB).
-  static const String defaultDb = String.fromEnvironment(
-    'ODOO_DB',
-    defaultValue: 'test18',
-  );
+  /// Active environment-resolved Odoo Database Name.
+  static String get defaultDb => AppEnvironmentConfig.current.database;
 
   /// Optional dev-only login prefill (empty in production builds).
   static const String defaultLogin = String.fromEnvironment(

@@ -39,6 +39,7 @@ class _ImageBubbleWidgetState extends State<ImageBubbleWidget> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.attachment.id != widget.attachment.id ||
         oldWidget.attachment.url != widget.attachment.url ||
+        oldWidget.attachment.accessToken != widget.attachment.accessToken ||
         oldWidget.attachment.data?.length != widget.attachment.data?.length) {
       _loadImage();
     }

@@ -1,4 +1,6 @@
 import 'package:dio/dio.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import '../../../../core/network/api_constants.dart';
 import '../../../../core/network/api_error_handler.dart';
@@ -8,6 +10,7 @@ import '../../../../core/network/dio_client.dart';
 import '../../../../core/network/odoo_bus_service.dart';
 import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/storage_service.dart';
+import '../../../chat/data/services/attachment_service.dart';
 import '../../domain/models/api_user_model.dart';
 import '../../domain/models/login_response.dart';
 
@@ -86,19 +89,53 @@ class AuthApiService {
         // Step 1b: Connect to Odoo WebSocket Bus
         OdooBusService.instance.connect();
 
-        // Step 2: Sync FCM token with backend database
-        final fcmToken = await _storageService.getFcmToken();
+        // Step 2: Ensure FCM token is generated and synced with backend (/api/save_fcm_token)
+        var fcmToken = await _storageService.getFcmToken();
+        if (fcmToken == null || fcmToken.isEmpty) {
+          try {
+            if (Firebase.apps.isNotEmpty) {
+              // ignore: deprecated_member_use
+              fcmToken = await FirebaseMessaging.instance.getToken();
+              if (fcmToken != null && fcmToken.isNotEmpty) {
+                await _storageService.saveFcmToken(fcmToken);
+                if (kDebugMode) {
+                  debugPrint('==================================================');
+                  debugPrint('[FCM] Generated on Login (${fcmToken.length} chars):');
+                  debugPrint('[FCM] $fcmToken');
+                  debugPrint('==================================================');
+                }
+              }
+            }
+          } catch (e) {
+            if (kDebugMode) {
+              debugPrint('[FCM] Could not generate FCM token on login: $e');
+            }
+          }
+        }
+
         if (fcmToken != null && fcmToken.isNotEmpty) {
           try {
-            await _dioClient.post(
+            if (kDebugMode) {
+              debugPrint(
+                '[FCM] Syncing FCM token on login -> POST ${ApiConstants.baseUrl}${ApiConstants.saveFcmToken}',
+              );
+            }
+            final fcmResp = await _dioClient.post(
               ApiConstants.saveFcmToken,
               data: {'fcm_token': fcmToken},
             );
+            if (kDebugMode) {
+              debugPrint(
+                '[FCM] Login sync response -> HTTP ${fcmResp.statusCode} | body: ${fcmResp.data}',
+              );
+            }
           } catch (e) {
             if (kDebugMode) {
               debugPrint('[Auth] Could not sync FCM token on login: $e');
             }
           }
+        } else if (kDebugMode) {
+          debugPrint('[FCM] WARNING: No FCM token available to send after login.');
         }
 
         return ApiResponse.success(
@@ -172,6 +209,9 @@ class AuthApiService {
       await OdooBusService.instance.disconnect();
       try {
         await NotificationService.instance.cancelAll();
+      } catch (_) {}
+      try {
+        await AttachmentService.instance.clearCachedAttachments();
       } catch (_) {}
 
       final response = await _dioClient.post(ApiConstants.logout);

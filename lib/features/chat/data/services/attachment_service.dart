@@ -9,7 +9,9 @@ import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import '../../../../core/network/api_error_handler.dart';
+import '../../../../core/network/attachment_url_builder.dart';
 import '../../../../core/network/dio_client.dart';
+import '../../../../core/storage/storage_service.dart';
 import '../../domain/models/channel_model.dart';
 
 class AttachmentPickResult {
@@ -36,8 +38,37 @@ class AttachmentActionResult {
 }
 
 class AttachmentService {
-  AttachmentService._();
+  AttachmentService._({DioClient? dioClient, StorageService? storage})
+    : _dioClient = dioClient,
+      _storage = storage;
+
   static final AttachmentService instance = AttachmentService._();
+
+  @visibleForTesting
+  factory AttachmentService.forTesting({
+    required DioClient dioClient,
+    StorageService? storage,
+  }) => AttachmentService._(dioClient: dioClient, storage: storage);
+
+  final DioClient? _dioClient;
+  final StorageService? _storage;
+
+  DioClient get _http => _dioClient ?? DioClient.instance;
+  StorageService get _store => _storage ?? StorageService.instance;
+
+  /// Clear all in-memory decoded images and cached temp attachment files (called on logout).
+  Future<void> clearCachedAttachments() async {
+    _imageBytesCache.clear();
+    try {
+      final baseDir = await getTemporaryDirectory();
+      final cacheDir = Directory('${baseDir.path}/chat_attachments');
+      if (await cacheDir.exists()) {
+        await cacheDir.delete(recursive: true);
+      }
+    } catch (_) {
+      // Non-fatal in headless / test environments
+    }
+  }
 
   /// Upper limit for JSON/base64 attachment uploads to prevent mobile OOM crashes (25 MB).
   static const int maxUploadBytes = 25 * 1024 * 1024;
@@ -96,7 +127,40 @@ class AttachmentService {
     }
   }
 
-  /// Load authenticated image bytes from inline base64, local file, or Odoo `/web/content/<id>`.
+  /// Resolve the primary `{BASE_URL}/web/content/{att.id}?access_token={token}` URL
+  /// using the attachment's own access token first, or the active session access token.
+  Future<({String? primaryUrl, String? sessionFallbackUrl})> _resolveUrls(
+    MessageAttachment attachment, {
+    required bool download,
+  }) async {
+    final hasAttachmentToken =
+        attachment.accessToken != null &&
+        attachment.accessToken!.trim().isNotEmpty;
+    final authToken = hasAttachmentToken ? null : await _store.getToken();
+
+    final primaryUrl = AttachmentUrlBuilder.resolveAttachmentUrl(
+      attachment,
+      fallbackAccessToken: authToken,
+      download: download,
+    );
+
+    String? sessionFallbackUrl;
+    if (!hasAttachmentToken &&
+        authToken != null &&
+        authToken.isNotEmpty &&
+        attachment.id != null &&
+        attachment.id! > 0) {
+      sessionFallbackUrl = AttachmentUrlBuilder.buildSessionAttachmentUrl(
+        attachmentId: attachment.id!,
+        download: download,
+      );
+    }
+
+    return (primaryUrl: primaryUrl, sessionFallbackUrl: sessionFallbackUrl);
+  }
+
+  /// Load authenticated image bytes from inline base64, local file, or
+  /// `{BASE_URL}/web/content/{att.id}?access_token={token}`.
   Future<Uint8List?> loadImageBytes(MessageAttachment attachment) async {
     final inline = getCachedBase64Image(attachment);
     if (inline != null) return inline;
@@ -109,31 +173,85 @@ class AttachmentService {
       }
     }
 
-    final url = attachment.resolvedImageUrl;
+    final resolved = await _resolveUrls(attachment, download: false);
+    final url = resolved.primaryUrl;
     if (url == null || url.isEmpty) return null;
 
-    final cached = _getCachedImage(url);
+    // Cache key uses attachment ID / sanitized path (never stores raw access token as key)
+    final cacheKey = attachment.id != null && attachment.id! > 0
+        ? 'att_img_${attachment.id}'
+        : AttachmentUrlBuilder.redactAccessToken(url);
+    final cached = _getCachedImage(cacheKey);
     if (cached != null) return cached;
 
+    final bytes = await _fetchImageBytesWithFallback(
+      primaryUrl: url,
+      fallbackUrl: resolved.sessionFallbackUrl,
+    );
+    if (bytes != null) {
+      _putCachedImage(cacheKey, bytes);
+    }
+    return bytes;
+  }
+
+  Future<Uint8List?> _fetchImageBytesWithFallback({
+    required String primaryUrl,
+    String? fallbackUrl,
+  }) async {
     try {
-      final response = await DioClient.instance.dio.get<List<int>>(
-        url,
-        options: Options(responseType: ResponseType.bytes),
-      );
-      final contentType =
-          response.headers.value('content-type')?.toLowerCase() ?? '';
-      if (contentType.contains('text/html')) {
-        return null; // Session expired redirect page, do not cache corrupt bytes
+      final bytes = await _fetchSingleImage(primaryUrl);
+      if (bytes != null) return bytes;
+    } on DioException catch (e) {
+      final code = e.response?.statusCode;
+      if (fallbackUrl != null &&
+          fallbackUrl != primaryUrl &&
+          (code == 401 || code == 403 || code == 404)) {
+        try {
+          return await _fetchSingleImage(fallbackUrl);
+        } catch (fallbackErr) {
+          if (kDebugMode) {
+            debugPrint(
+              '[AttachmentService] fallback image fetch error: ${AttachmentUrlBuilder.redactAccessToken(fallbackErr.toString())}',
+            );
+          }
+          return null;
+        }
       }
-      final data = response.data;
-      if (data == null || data.isEmpty) return null;
-      final bytes = Uint8List.fromList(data);
-      _putCachedImage(url, bytes);
-      return bytes;
+      if (kDebugMode) {
+        debugPrint(
+          '[AttachmentService] loadImageBytes error (HTTP $code): ${AttachmentUrlBuilder.redactAccessToken(e.message ?? '')}',
+        );
+      }
+      return null;
     } catch (e) {
-      if (kDebugMode) debugPrint('[AttachmentService] loadImageBytes error: $e');
+      if (kDebugMode) {
+        debugPrint(
+          '[AttachmentService] loadImageBytes error: ${AttachmentUrlBuilder.redactAccessToken(e.toString())}',
+        );
+      }
       return null;
     }
+    return null;
+  }
+
+  Future<Uint8List?> _fetchSingleImage(String url) async {
+    final response = await _http.dio.get<List<int>>(
+      url,
+      options: Options(responseType: ResponseType.bytes),
+    );
+    final contentType =
+        response.headers.value('content-type')?.toLowerCase() ?? '';
+    final data = response.data;
+    if (data == null || data.isEmpty) return null;
+    final bytes = Uint8List.fromList(data);
+    if (looksLikeCorruptedHtmlRedirect(
+      bytes,
+      expectedMime: 'image/*',
+      responseContentType: contentType,
+    )) {
+      return null; // Session expired redirect page, do not cache corrupt bytes
+    }
+    return bytes;
   }
 
   /// Pick a single image from Gallery or Camera with automatic resizing/compression.
@@ -427,31 +545,55 @@ class AttachmentService {
         return AttachmentActionResult(success: true, filePath: targetFile.path);
       }
 
-      // 3. Download via authenticated DioClient
-      final downloadUrl = attachment.resolvedDownloadUrl;
+      // 3. Download via centralized `{BASE_URL}/web/content/{att.id}?access_token={token}`
+      final resolved = await _resolveUrls(attachment, download: false);
+      final downloadUrl = resolved.primaryUrl;
       if (downloadUrl == null || downloadUrl.isEmpty) {
         return const AttachmentActionResult(
           success: false,
-          error: 'Attachment URL is unavailable.',
+          error: 'Attachment ID or URL is unavailable.',
         );
       }
 
-      final response = await DioClient.instance.dio.get<List<int>>(
-        downloadUrl,
-        cancelToken: cancelToken,
-        options: Options(responseType: ResponseType.bytes),
-        onReceiveProgress: (received, total) {
-          if (total > 0) {
-            onProgress?.call((received / total).clamp(0.0, 1.0));
-          }
-        },
-      );
+      Response<List<int>> response;
+      try {
+        response = await _http.dio.get<List<int>>(
+          downloadUrl,
+          cancelToken: cancelToken,
+          options: Options(responseType: ResponseType.bytes),
+          onReceiveProgress: (received, total) {
+            if (total > 0) {
+              onProgress?.call((received / total).clamp(0.0, 1.0));
+            }
+          },
+        );
+      } on DioException catch (e) {
+        final code = e.response?.statusCode;
+        final fallbackUrl = resolved.sessionFallbackUrl;
+        if (!CancelToken.isCancel(e) &&
+            fallbackUrl != null &&
+            fallbackUrl != downloadUrl &&
+            (code == 401 || code == 403 || code == 404)) {
+          response = await _http.dio.get<List<int>>(
+            fallbackUrl,
+            cancelToken: cancelToken,
+            options: Options(responseType: ResponseType.bytes),
+            onReceiveProgress: (received, total) {
+              if (total > 0) {
+                onProgress?.call((received / total).clamp(0.0, 1.0));
+              }
+            },
+          );
+        } else {
+          rethrow;
+        }
+      }
 
       final rawBytes = response.data;
       if (rawBytes == null || rawBytes.isEmpty) {
         return const AttachmentActionResult(
           success: false,
-          error: 'Downloaded file is empty.',
+          error: 'Downloaded file is empty or corrupted.',
         );
       }
 
@@ -465,7 +607,7 @@ class AttachmentService {
         return const AttachmentActionResult(
           success: false,
           error:
-              'Attachment link expired or access denied. Please sign in again.',
+              'Attachment access token expired or access denied. Please refresh or sign in again.',
         );
       }
 
@@ -483,6 +625,20 @@ class AttachmentService {
           error: 'Download cancelled.',
         );
       }
+      final code = e.response?.statusCode;
+      if (code == 401 || code == 403) {
+        return const AttachmentActionResult(
+          success: false,
+          error:
+              'Attachment access token expired or unauthorized. Please sign in again.',
+        );
+      }
+      if (code == 404) {
+        return const AttachmentActionResult(
+          success: false,
+          error: 'Attachment is unavailable or was deleted on the server.',
+        );
+      }
       return AttachmentActionResult(
         success: false,
         error: ApiErrorHandler.extractDioMessage(
@@ -492,11 +648,13 @@ class AttachmentService {
       );
     } catch (e) {
       if (kDebugMode) {
-        debugPrint('[AttachmentService] downloadAttachment error: $e');
+        debugPrint(
+          '[AttachmentService] downloadAttachment error: ${AttachmentUrlBuilder.redactAccessToken(e.toString())}',
+        );
       }
-      return AttachmentActionResult(
+      return const AttachmentActionResult(
         success: false,
-        error: 'Unable to download attachment: $e',
+        error: 'Unable to download attachment. Please retry.',
       );
     }
   }

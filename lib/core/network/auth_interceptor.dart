@@ -3,6 +3,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import '../storage/storage_service.dart';
 import 'api_error_handler.dart';
+import 'attachment_url_builder.dart';
 
 /// Broadcasts session-expiration events so the app can redirect to Login once.
 class SessionEvents {
@@ -50,7 +51,9 @@ class AuthInterceptor extends Interceptor {
     }
 
     if (kDebugMode) {
-      debugPrint('[HTTP] ${options.method} ${options.path}');
+      debugPrint(
+        '[HTTP] ${options.method} ${AttachmentUrlBuilder.redactAccessToken(options.path)}',
+      );
     }
     super.onRequest(options, handler);
   }
@@ -72,7 +75,7 @@ class AuthInterceptor extends Interceptor {
 
     if (kDebugMode) {
       debugPrint(
-        '[HTTP] ${response.statusCode} ${response.requestOptions.path}',
+        '[HTTP] ${response.statusCode} ${AttachmentUrlBuilder.redactAccessToken(response.requestOptions.path)}',
       );
     }
 
@@ -90,7 +93,7 @@ class AuthInterceptor extends Interceptor {
     final statusCode = err.response?.statusCode;
     if (kDebugMode) {
       debugPrint(
-        '[HTTP ERROR] ${statusCode ?? err.type.name} ${err.requestOptions.path}',
+        '[HTTP ERROR] ${statusCode ?? err.type.name} ${AttachmentUrlBuilder.redactAccessToken(err.requestOptions.path)}',
       );
     }
 

@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/network/odoo_bus_service.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../domain/models/channel_model.dart';
+import '../repositories/reaction_repository.dart';
 import '../services/chat_api_service.dart';
 import '../services/odoo_discuss_service.dart';
 
@@ -75,6 +77,7 @@ class ChatState {
 class ChatNotifier extends StateNotifier<ChatState> {
   final ChatApiService _chatApiService;
   final OdooDiscussService _discussService;
+  final ReactionRepository _reactionRepository;
   final StorageService _storage;
 
   StreamSubscription<OdooBusMessageEvent>? _msgSub;
@@ -82,6 +85,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
   StreamSubscription<OdooReactionEvent>? _reactionSub;
   StreamSubscription<OdooReadReceiptEvent>? _receiptSub;
   StreamSubscription<OdooMessageUpdateEvent>? _updateSub;
+  final Map<int, CancelToken> _activeUploadTokens = {};
   Timer? _incomingTypingTimer;
   Timer? _outgoingTypingDebounce;
   bool _isCurrentlyTypingOut = false;
@@ -91,8 +95,10 @@ class ChatNotifier extends StateNotifier<ChatState> {
   ChatNotifier(
     this._chatApiService, {
     OdooDiscussService? discussService,
+    ReactionRepository? reactionRepository,
     StorageService? storage,
   }) : _discussService = discussService ?? OdooDiscussService(),
+       _reactionRepository = reactionRepository ?? ReactionRepository(),
        _storage = storage ?? StorageService.instance,
        super(ChatState()) {
     _hydrateIdentity();
@@ -230,13 +236,18 @@ class ChatNotifier extends StateNotifier<ChatState> {
         }
       }
 
+      final clearedBefore = await _storage.getChannelClearedBeforeId(channel.id);
+      final visibleMessages = clearedBefore > 0
+          ? normalized.where((m) => m.id <= 0 || m.id > clearedBefore).toList()
+          : normalized;
+
       state = state.copyWith(
         isLoading: false,
         channel: channel,
-        messages: normalized,
+        messages: visibleMessages,
         firstUnreadMessageId: firstUnreadId,
         clearFirstUnread: firstUnreadId == null,
-        hasMoreHistory: normalized.length >= 20,
+        hasMoreHistory: visibleMessages.length >= 20,
         error: null,
       );
 
@@ -468,17 +479,22 @@ class ChatNotifier extends StateNotifier<ChatState> {
       error: null,
     );
 
+    final cancelToken = CancelToken();
+    _activeUploadTokens[tempId] = cancelToken;
+
     final response = await _chatApiService.sendMessage(
       channelId: state.channel!.id,
       body: body,
       attachments: attachments,
       parentId: replyToId,
+      cancelToken: cancelToken,
       onSendProgress: (sent, total) {
         if (!mounted || total <= 0) return;
         final ratio = (sent / total).clamp(0.05, 0.99);
         _updateMessageById(tempId, (m) => m.copyWith(uploadProgress: ratio));
       },
     );
+    _activeUploadTokens.remove(tempId);
 
     if (!mounted) return response.success;
 
@@ -559,6 +575,35 @@ class ChatNotifier extends StateNotifier<ChatState> {
     }
   }
 
+  /// Cancel an in-flight attachment upload and mark it failed so user can retry or discard.
+  void cancelUpload(int tempId) {
+    final token = _activeUploadTokens.remove(tempId);
+    if (token != null && !token.isCancelled) {
+      token.cancel('Upload cancelled by user');
+    }
+    _updateMessageById(
+      tempId,
+      (m) => m.copyWith(deliveryStatus: 'failed', clearUploadProgress: true),
+    );
+    state = state.copyWith(isSending: false, error: 'Upload cancelled.');
+  }
+
+  /// Clear conversation view locally by saving a watermark without deleting Odoo DB records.
+  Future<void> clearChatHistoryLocally() async {
+    final channel = state.channel;
+    if (channel == null) return;
+    final maxId = state.messages
+        .where((m) => m.id > 0)
+        .fold<int>(0, (prev, m) => m.id > prev ? m.id : prev);
+    if (maxId > 0) {
+      await _storage.setChannelClearedBeforeId(channel.id, maxId);
+    }
+    await _storage.clearCachedMessages(channel.partnerId);
+    if (mounted) {
+      state = state.copyWith(messages: const [], hasMoreHistory: false);
+    }
+  }
+
   /// Retry sending a failed optimistic message.
   Future<bool> retryFailedMessage(int failedTempId) async {
     final idx = state.messages.indexWhere((m) => m.id == failedTempId);
@@ -577,11 +622,11 @@ class ChatNotifier extends StateNotifier<ChatState> {
     );
   }
 
-  /// Toggle an emoji reaction on a message and synchronize with Odoo 18 (`/mail/message/reaction`).
+  /// Toggle an emoji reaction on a message via `POST /api/chat/message/reaction`.
   ///
-  /// When the user has already reacted with [emoji], tapping it again removes their reaction.
-  /// When [syncWithBackend] is true (default for live UI), the update is synced to Odoo and
-  /// rolled back cleanly if Odoo rejects the request.
+  /// Uses [ReactionRepository] for in-flight duplicate protection, optimistic UI
+  /// updates, authoritative backend reaction reconciliation (when returned by the API),
+  /// and automatic rollback on failure.
   Future<bool> toggleReaction(
     int messageId,
     String emoji, {
@@ -590,64 +635,46 @@ class ChatNotifier extends StateNotifier<ChatState> {
     final idx = state.messages.indexWhere((m) => m.id == messageId);
     if (idx == -1) return false;
 
+    if (syncWithBackend &&
+        _reactionRepository.isRequestInFlight(messageId, emoji)) {
+      return false;
+    }
+
     final original = state.messages[idx];
     final myId = _myPartnerId ?? -1;
     final myName = _myName ?? 'You';
 
-    final details = Map<String, MessageReactionDetail>.from(
-      original.reactionDetails,
+    final toggled = ReactionRepository.applyOptimisticToggle(
+      message: original,
+      emoji: emoji,
+      myPartnerId: myId,
+      myName: myName,
     );
-    // Hydrate details from legacy reactions map if needed
-    original.reactions.forEach((k, v) {
-      details.putIfAbsent(k, () => MessageReactionDetail(emoji: k, count: v));
-    });
 
-    final existing = details[emoji];
-    final alreadyReacted = existing != null && existing.partnerIds.contains(myId);
-    final isAdding = !alreadyReacted;
-
-    if (isAdding) {
-      final pIds = [...(existing?.partnerIds ?? const <int>[]), myId];
-      final pNames = [...(existing?.partnerNames ?? const <String>[]), myName];
-      details[emoji] = MessageReactionDetail(
-        emoji: emoji,
-        count: (existing?.count ?? 0) + 1,
-        partnerIds: pIds,
-        partnerNames: pNames,
-      );
-    } else {
-      final newCount = (existing.count - 1).clamp(0, 9999);
-      if (newCount <= 0) {
-        details.remove(emoji);
-      } else {
-        final pIds = List<int>.from(existing.partnerIds)..remove(myId);
-        final pNames = List<String>.from(existing.partnerNames)..remove(myName);
-        details[emoji] = existing.copyWith(
-          count: newCount,
-          partnerIds: pIds,
-          partnerNames: pNames,
-        );
-      }
-    }
-
-    _updateMessageById(
-      messageId,
-      (m) => m.copyWith(reactionDetails: details),
-    );
+    _updateMessageById(messageId, (_) => toggled.updatedMessage);
 
     if (syncWithBackend && messageId > 0 && state.channel != null) {
-      final res = await _discussService.toggleReaction(
+      final res = await _reactionRepository.toggleReaction(
         messageId: messageId,
         emoji: emoji,
-        add: isAdding,
+        currentlyReacted: !toggled.isAdding,
       );
-      if (!res.success && mounted) {
-        // Rollback on failure and surface honest error
+      if (!mounted) return res.success;
+      if (!res.success) {
+        // Rollback cleanly on failure and surface honest backend error
         _updateMessageById(messageId, (_) => original);
         state = state.copyWith(
-          error: res.message ?? 'Could not sync reaction with Odoo',
+          error: res.message ?? 'Could not update reaction',
         );
         return false;
+      }
+      // If backend returned authoritative updated reactions, reconcile with it
+      final serverReactions = res.data?.serverReactions;
+      if (serverReactions != null) {
+        _updateMessageById(
+          messageId,
+          (m) => m.copyWith(reactionDetails: serverReactions),
+        );
       }
     }
 
@@ -994,6 +1021,10 @@ class ChatNotifier extends StateNotifier<ChatState> {
 
   @override
   void dispose() {
+    for (final token in _activeUploadTokens.values) {
+      if (!token.isCancelled) token.cancel('disposed');
+    }
+    _activeUploadTokens.clear();
     _msgSub?.cancel();
     _typingSub?.cancel();
     _reactionSub?.cancel();
@@ -1008,5 +1039,10 @@ class ChatNotifier extends StateNotifier<ChatState> {
 final chatApiProvider = StateNotifierProvider<ChatNotifier, ChatState>((ref) {
   final chatApiService = ref.watch(chatApiServiceProvider);
   final discussService = ref.watch(odooDiscussServiceProvider);
-  return ChatNotifier(chatApiService, discussService: discussService);
+  final reactionRepo = ref.watch(reactionRepositoryProvider);
+  return ChatNotifier(
+    chatApiService,
+    discussService: discussService,
+    reactionRepository: reactionRepo,
+  );
 });

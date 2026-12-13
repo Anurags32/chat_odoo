@@ -2,10 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../../core/network/websocket_service.dart';
+import '../../../../core/router/app_router.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/utils/date_time_utils.dart';
 import '../../../../core/widgets/empty_state_widget.dart';
+import '../../../../core/widgets/reusable_app_bars.dart';
+import '../../../../core/widgets/reusable_error_widgets.dart';
+import '../../../../core/widgets/reusable_loading_widgets.dart';
 import '../../../../core/widgets/user_avatar_widget.dart';
 import '../../../auth/data/providers/auth_api_provider.dart';
 import '../../../auth/domain/models/api_user_model.dart';
@@ -455,9 +459,22 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
     final reversedMessages = filteredMessages.reversed.toList();
 
     return PopScope(
-      canPop: true,
+      canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (didPop) _cleanupOnExit();
+        if (didPop) {
+          _cleanupOnExit();
+          return;
+        }
+        if (_isSearching) {
+          setState(() {
+            _isSearching = false;
+            _searchQuery = '';
+            _searchController.clear();
+          });
+          return;
+        }
+        _cleanupOnExit();
+        AppNavigation.safePop(context);
       },
       child: Scaffold(
         backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
@@ -472,42 +489,21 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
 
                 Expanded(
                   child: chatState.isLoading && allMessages.isEmpty
-                      ? const Center(
-                          child: CircularProgressIndicator(
-                            color: AppColors.primary,
-                          ),
+                      ? ReusableLoadingWidgets.centeredSpinner(
+                          context: context,
+                          message: 'Loading conversation...',
                         )
                       : chatState.error != null && allMessages.isEmpty
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Icon(
-                                  Icons.error_outline_rounded,
-                                  size: 48,
-                                  color: AppColors.error,
-                                ),
-                                const SizedBox(height: 12),
-                                Text(
-                                  chatState.error!,
-                                  textAlign: TextAlign.center,
-                                ),
-                                const SizedBox(height: 14),
-                                ElevatedButton.icon(
-                                  onPressed: () => ref
-                                      .read(chatApiProvider.notifier)
-                                      .createChannel(
-                                        widget.user.partnerId,
-                                        channelId: widget.user.channelId,
-                                      ),
-                                  icon: const Icon(Icons.refresh_rounded),
-                                  label: const Text('Retry'),
-                                ),
-                              ],
-                            ),
-                          ),
+                      ? ReusableErrorWidgets.errorState(
+                          context: context,
+                          title: 'Unable to Load Chat',
+                          message: chatState.error!,
+                          onRetry: () => ref
+                              .read(chatApiProvider.notifier)
+                              .createChannel(
+                                widget.user.partnerId,
+                                channelId: widget.user.channelId,
+                              ),
                         )
                       : filteredMessages.isEmpty
                       ? EmptyStateWidget(
@@ -680,6 +676,37 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
     );
   }
 
+  Future<void> _confirmClearChat() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Clear Chat'),
+        content: const Text(
+          'Hide all current messages in this chat on this device? Messages on Odoo for other participants will not be deleted.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppColors.error),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Clear Chat'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      await ref.read(chatApiProvider.notifier).clearChatHistoryLocally();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Chat cleared on this device')),
+        );
+      }
+    }
+  }
+
   PreferredSizeWidget _buildAppBar(
     ApiUserModel liveUser,
     WsStatus wsStatus,
@@ -687,47 +714,23 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
     bool isDark,
   ) {
     if (_isSearching) {
-      return AppBar(
-        elevation: 0,
-        backgroundColor: isDark ? AppColors.darkSurface : AppColors.lightSurface,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded),
-          onPressed: () {
-            setState(() {
-              _isSearching = false;
-              _searchQuery = '';
-              _searchController.clear();
-            });
-          },
-        ),
-        title: TextField(
-          controller: _searchController,
-          autofocus: true,
-          style: TextStyle(
-            color: isDark
-                ? AppColors.darkTextPrimary
-                : AppColors.lightTextPrimary,
-            fontSize: 16,
-          ),
-          decoration: const InputDecoration(
-            hintText: 'Search in conversation...',
-            border: InputBorder.none,
-            enabledBorder: InputBorder.none,
-            focusedBorder: InputBorder.none,
-            filled: false,
-          ),
-          onChanged: (val) => setState(() => _searchQuery = val),
-        ),
-        actions: [
-          if (_searchQuery.isNotEmpty)
-            IconButton(
-              icon: const Icon(Icons.clear_rounded),
-              onPressed: () {
-                _searchController.clear();
-                setState(() => _searchQuery = '');
-              },
-            ),
-        ],
+      return ReusableAppBars.search(
+        context: context,
+        controller: _searchController,
+        hintText: 'Search in conversation...',
+        query: _searchQuery,
+        onClose: () {
+          setState(() {
+            _isSearching = false;
+            _searchQuery = '';
+            _searchController.clear();
+          });
+        },
+        onChanged: (val) => setState(() => _searchQuery = val),
+        onClear: () {
+          _searchController.clear();
+          setState(() => _searchQuery = '');
+        },
       );
     }
 
@@ -741,60 +744,21 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
         ? 'away'
         : DateTimeUtils.formatLastSeen(liveUser.lastMessageDate);
 
-    return AppBar(
-      elevation: 0,
-      backgroundColor: isDark ? AppColors.darkSurface : AppColors.lightSurface,
-      leading: IconButton(
-        icon: const Icon(Icons.arrow_back_rounded),
-        onPressed: () => context.pop(),
+    return ReusableAppBars.chat(
+      context: context,
+      avatar: UserAvatarWidget(
+        user: liveUser,
+        radius: 19,
+        showOnlineIndicator: true,
       ),
-      titleSpacing: 0,
-      title: InkWell(
-        onTap: () => _showContactInfoSheet(liveUser),
-        borderRadius: BorderRadius.circular(10),
-        child: Row(
-          children: [
-            UserAvatarWidget(
-              user: liveUser,
-              radius: 19,
-              showOnlineIndicator: true,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    liveUser.name,
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                      color: isDark
-                          ? AppColors.darkTextPrimary
-                          : AppColors.lightTextPrimary,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  Text(
-                    statusSubtitle,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: (chatState.isPartnerTyping || liveUser.isOnline)
-                          ? AppColors.online
-                          : (isDark
-                                ? AppColors.darkTextSecondary
-                                : AppColors.lightTextSecondary),
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
+      title: liveUser.name,
+      subtitle: statusSubtitle,
+      highlightSubtitle: chatState.isPartnerTyping || liveUser.isOnline,
+      onTitleTap: () => _showContactInfoSheet(liveUser),
+      onBack: () {
+        _cleanupOnExit();
+        AppNavigation.safePop(context);
+      },
       actions: [
         IconButton(
           icon: const Icon(Icons.phone_outlined, size: 22),
@@ -824,6 +788,8 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
               );
             } else if (value == 'info') {
               _showContactInfoSheet(liveUser);
+            } else if (value == 'clear') {
+              _confirmClearChat();
             }
           },
           itemBuilder: (context) => const [
@@ -833,6 +799,14 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
               child: Text('Shared Media, Docs & Starred'),
             ),
             PopupMenuItem(value: 'info', child: Text('Contact Info')),
+            PopupMenuDivider(),
+            PopupMenuItem(
+              value: 'clear',
+              child: Text(
+                'Clear Chat',
+                style: TextStyle(color: AppColors.error),
+              ),
+            ),
           ],
         ),
       ],
@@ -854,18 +828,8 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
       itemCount: totalCount,
       itemBuilder: (context, index) {
         if (chatState.isLoadingMore && index == reversedMessages.length) {
-          return const Padding(
-            padding: EdgeInsets.symmetric(vertical: 14),
-            child: Center(
-              child: SizedBox(
-                width: 22,
-                height: 22,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: AppColors.primary,
-                ),
-              ),
-            ),
+          return ReusableLoadingWidgets.paginationFooter(
+            label: 'Loading older messages...',
           );
         }
 
@@ -967,6 +931,14 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
                   ? () => ref
                         .read(chatApiProvider.notifier)
                         .retryFailedMessage(message.id)
+                  : null,
+              onCancelUpload:
+                  (message.uploadProgress != null &&
+                      message.uploadProgress! < 1.0 &&
+                      message.id < 0)
+                  ? () => ref
+                        .read(chatApiProvider.notifier)
+                        .cancelUpload(message.id)
                   : null,
               onReact: (emoji) => ref
                   .read(chatApiProvider.notifier)

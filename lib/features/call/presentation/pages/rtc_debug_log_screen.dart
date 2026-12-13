@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/widgets/reusable_app_bars.dart';
 import '../../data/providers/call_provider.dart';
 import '../../data/services/rtc_call_service.dart';
 
@@ -77,13 +78,12 @@ class _RtcDebugLogScreenState extends ConsumerState<RtcDebugLogScreen> {
 
     return Scaffold(
       backgroundColor: const Color(0xFF0F172A),
-      appBar: AppBar(
-        title: const Text(
-          'RTC Live Diagnostics',
-          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-        ),
+      appBar: ReusableAppBars.standard(
+        context: context,
+        title: 'RTC Live Diagnostics',
+        showBackButton: true,
         backgroundColor: const Color(0xFF1E293B),
-        elevation: 0,
+        foregroundColor: Colors.white,
         actions: [
           IconButton(
             tooltip: 'Copy all logs to clipboard',

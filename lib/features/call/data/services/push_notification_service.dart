@@ -235,28 +235,38 @@ class PushNotificationService {
         );
       }
 
-      // 3. Subscribe to Firebase Messaging 17+ `onRegistered` & invoke `register()`
-      // (replaces deprecated `getToken` and `onTokenRefresh`).
-      await _registeredSub?.cancel();
-      _registeredSub = messaging.onRegistered.listen((token) async {
-        if (token.isEmpty) return;
-        if (kDebugMode) {
-          final masked = token.length > 10
-              ? '${token.substring(0, 6)}...${token.substring(token.length - 4)}'
-              : '***';
-          debugPrint('[FCM] Registered token: $masked');
-        }
-        await StorageService.instance.saveFcmToken(token);
-        await saveFcmTokenToDatabase(token);
-      });
-
-      try {
-        await messaging.register();
-      } catch (e) {
-        if (kDebugMode) {
-          debugPrint('[FCM] register() skipped/unavailable: $e');
+      // 3. Generate/fetch the actual FCM Registration Token (used by Odoo / Firebase Admin SDK)
+      // Note: In firebase_messaging 17.x, `register()`/`onRegistered` emits a 22-char
+      // Firebase Installation ID (FID), whereas standard Odoo FCM backends require
+      // the classic FCM registration token from `getToken()` / `onTokenRefresh`.
+      if (Platform.isIOS) {
+        try {
+          final apnsToken = await messaging.getAPNSToken();
+          if (kDebugMode) {
+            debugPrint(
+              '[FCM] iOS APNs Token: ${apnsToken != null ? "RECEIVED (${apnsToken.length} chars)" : "NULL (simulator or APNs not ready)"}',
+            );
+          }
+        } catch (e) {
+          if (kDebugMode) debugPrint('[FCM] getAPNSToken error: $e');
         }
       }
+
+      await fetchAndSyncFcmToken();
+
+      // Listen for future FCM token rotations
+      await _registeredSub?.cancel();
+      // ignore: deprecated_member_use
+      _registeredSub = messaging.onTokenRefresh.listen((newToken) async {
+        if (newToken.isEmpty) return;
+        if (kDebugMode) {
+          debugPrint('==================================================');
+          debugPrint('[FCM] Token Refreshed: $newToken');
+          debugPrint('==================================================');
+        }
+        await StorageService.instance.saveFcmToken(newToken);
+        await saveFcmTokenToDatabase(newToken);
+      });
 
       // 4. Handle Foreground FCM Messages
       await _onMessageSub?.cancel();
@@ -366,23 +376,85 @@ class PushNotificationService {
     }
   }
 
+  /// Explicitly fetch/generate the current FCM registration token, log it in
+  /// debug mode, persist it locally, and sync it to Odoo if logged in.
+  Future<String?> fetchAndSyncFcmToken() async {
+    try {
+      if (Firebase.apps.isEmpty) {
+        await Firebase.initializeApp(
+          options: DefaultFirebaseOptions.currentPlatform,
+        );
+      }
+      // ignore: deprecated_member_use
+      final token = await FirebaseMessaging.instance.getToken();
+      if (token == null || token.isEmpty) {
+        if (kDebugMode) {
+          debugPrint('[FCM] WARNING: FirebaseMessaging.getToken() returned NULL/empty!');
+        }
+        return null;
+      }
+
+      if (kDebugMode) {
+        debugPrint('==================================================');
+        debugPrint('[FCM] Generated FCM Token (${token.length} chars):');
+        debugPrint('[FCM] $token');
+        debugPrint('==================================================');
+      }
+
+      await StorageService.instance.saveFcmToken(token);
+      await saveFcmTokenToDatabase(token);
+      return token;
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('[FCM] ERROR generating FCM token: $e');
+      }
+      return null;
+    }
+  }
+
   /// Sync FCM token to Odoo backend (`/api/save_fcm_token`) when logged in.
   Future<bool> saveFcmTokenToDatabase(String token) async {
     try {
       final isLoggedIn = await StorageService.instance.isLoggedIn();
-      if (!isLoggedIn) return false;
+      if (!isLoggedIn) {
+        if (kDebugMode) {
+          debugPrint(
+            '[FCM] User not logged in yet — token saved locally and will sync immediately after login.',
+          );
+        }
+        return false;
+      }
+
+      final endpoint = '${ApiConstants.baseUrl}${ApiConstants.saveFcmToken}';
+      if (kDebugMode) {
+        debugPrint('[FCM] Sending FCM token to: POST $endpoint');
+      }
 
       final response = await _dioClient.post(
         ApiConstants.saveFcmToken,
         data: {'fcm_token': token},
       );
 
+      if (kDebugMode) {
+        debugPrint(
+          '[FCM] POST /api/save_fcm_token -> HTTP ${response.statusCode} | response: ${response.data}',
+        );
+      }
+
       if (response.statusCode == 200) {
         final data = response.data;
         if (data is Map &&
             (data['success'] == true || data['status'] == 'success')) {
+          if (kDebugMode) {
+            debugPrint('[FCM] Token synced to Odoo backend successfully.');
+          }
           return true;
         }
+      }
+      if (kDebugMode) {
+        debugPrint(
+          '[FCM] Backend did not confirm success (HTTP ${response.statusCode}).',
+        );
       }
       return false;
     } catch (e) {

@@ -34,140 +34,156 @@ class _HomeShellScreenState extends ConsumerState<HomeShellScreen> {
     final isWide = MediaQuery.of(context).size.width >= 720;
 
     if (isWide) {
-      return Scaffold(
-        body: Column(
-          children: [
-            const ConnectivityBanner(),
-            Expanded(
-              child: Row(
-                children: [
-                  NavigationRail(
-                    selectedIndex: _currentIndex,
-                    onDestinationSelected: (idx) =>
-                        setState(() => _currentIndex = idx),
-                    backgroundColor: isDark
-                        ? AppColors.darkSurface
-                        : AppColors.lightSurface,
-                    labelType: NavigationRailLabelType.all,
-                    selectedIconTheme: const IconThemeData(
-                      color: AppColors.primary,
-                    ),
-                    selectedLabelTextStyle: const TextStyle(
-                      color: AppColors.primary,
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                    ),
-                    destinations: [
-                      NavigationRailDestination(
-                        icon: _badgedIcon(
-                          Icons.chat_bubble_outline_rounded,
-                          totalUnread,
+      return PopScope(
+        canPop: _currentIndex == 0,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && _currentIndex != 0) {
+            setState(() => _currentIndex = 0);
+          }
+        },
+        child: Scaffold(
+          body: Column(
+            children: [
+              const ConnectivityBanner(),
+              Expanded(
+                child: Row(
+                  children: [
+                    NavigationRail(
+                      selectedIndex: _currentIndex,
+                      onDestinationSelected: (idx) =>
+                          setState(() => _currentIndex = idx),
+                      backgroundColor: isDark
+                          ? AppColors.darkSurface
+                          : AppColors.lightSurface,
+                      labelType: NavigationRailLabelType.all,
+                      selectedIconTheme: const IconThemeData(
+                        color: AppColors.primary,
+                      ),
+                      selectedLabelTextStyle: const TextStyle(
+                        color: AppColors.primary,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
+                      ),
+                      destinations: [
+                        NavigationRailDestination(
+                          icon: _badgedIcon(
+                            Icons.chat_bubble_outline_rounded,
+                            totalUnread,
+                          ),
+                          selectedIcon: _badgedIcon(
+                            Icons.chat_bubble_rounded,
+                            totalUnread,
+                          ),
+                          label: const Text('Chats'),
                         ),
-                        selectedIcon: _badgedIcon(
-                          Icons.chat_bubble_rounded,
-                          totalUnread,
+                        const NavigationRailDestination(
+                          icon: Icon(Icons.phone_outlined),
+                          selectedIcon: Icon(Icons.phone_rounded),
+                          label: Text('Calls'),
                         ),
-                        label: const Text('Chats'),
-                      ),
-                      const NavigationRailDestination(
-                        icon: Icon(Icons.phone_outlined),
-                        selectedIcon: Icon(Icons.phone_rounded),
-                        label: Text('Calls'),
-                      ),
-                      const NavigationRailDestination(
-                        icon: Icon(Icons.people_outline_rounded),
-                        selectedIcon: Icon(Icons.people_rounded),
-                        label: Text('Contacts'),
-                      ),
-                      const NavigationRailDestination(
-                        icon: Icon(Icons.person_outline_rounded),
-                        selectedIcon: Icon(Icons.person_rounded),
-                        label: Text('Profile'),
-                      ),
-                    ],
-                  ),
-                  VerticalDivider(
-                    width: 1,
-                    color: isDark
-                        ? AppColors.darkBorder
-                        : AppColors.lightBorder,
-                  ),
-                  Expanded(
-                    child: IndexedStack(
-                      index: _currentIndex,
-                      children: _screens,
+                        const NavigationRailDestination(
+                          icon: Icon(Icons.people_outline_rounded),
+                          selectedIcon: Icon(Icons.people_rounded),
+                          label: Text('Contacts'),
+                        ),
+                        const NavigationRailDestination(
+                          icon: Icon(Icons.person_outline_rounded),
+                          selectedIcon: Icon(Icons.person_rounded),
+                          label: Text('Profile'),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
+                    VerticalDivider(
+                      width: 1,
+                      color: isDark
+                          ? AppColors.darkBorder
+                          : AppColors.lightBorder,
+                    ),
+                    Expanded(
+                      child: IndexedStack(
+                        index: _currentIndex,
+                        children: _screens,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       );
     }
 
-    return Scaffold(
-      body: Column(
-        children: [
-          const ConnectivityBanner(),
-          Expanded(
-            child: IndexedStack(index: _currentIndex, children: _screens),
-          ),
-        ],
-      ),
-      bottomNavigationBar: Container(
-        decoration: BoxDecoration(
-          color: isDark ? AppColors.darkSurface : AppColors.lightSurface,
-          border: Border(
-            top: BorderSide(
-              color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
-              width: 1,
-            ),
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: isDark ? 0.3 : 0.05),
-              blurRadius: 10,
-              offset: const Offset(0, -2),
+    return PopScope(
+      canPop: _currentIndex == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _currentIndex != 0) {
+          setState(() => _currentIndex = 0);
+        }
+      },
+      child: Scaffold(
+        body: Column(
+          children: [
+            const ConnectivityBanner(),
+            Expanded(
+              child: IndexedStack(index: _currentIndex, children: _screens),
             ),
           ],
         ),
-        child: SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
-              children: [
-                _buildNavItem(
-                  index: 0,
-                  icon: Icons.chat_bubble_outline_rounded,
-                  activeIcon: Icons.chat_bubble_rounded,
-                  label: 'Chats',
-                  isDark: isDark,
-                  badgeCount: totalUnread,
-                ),
-                _buildNavItem(
-                  index: 1,
-                  icon: Icons.phone_outlined,
-                  activeIcon: Icons.phone_rounded,
-                  label: 'Calls',
-                  isDark: isDark,
-                ),
-                _buildNavItem(
-                  index: 2,
-                  icon: Icons.people_outline_rounded,
-                  activeIcon: Icons.people_rounded,
-                  label: 'Contacts',
-                  isDark: isDark,
-                ),
-                _buildNavItem(
-                  index: 3,
-                  icon: Icons.person_outline_rounded,
-                  activeIcon: Icons.person_rounded,
-                  label: 'Profile',
-                  isDark: isDark,
-                ),
-              ],
+        bottomNavigationBar: Container(
+          decoration: BoxDecoration(
+            color: isDark ? AppColors.darkSurface : AppColors.lightSurface,
+            border: Border(
+              top: BorderSide(
+                color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+                width: 1,
+              ),
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.3 : 0.05),
+                blurRadius: 10,
+                offset: const Offset(0, -2),
+              ),
+            ],
+          ),
+          child: SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: [
+                  _buildNavItem(
+                    index: 0,
+                    icon: Icons.chat_bubble_outline_rounded,
+                    activeIcon: Icons.chat_bubble_rounded,
+                    label: 'Chats',
+                    isDark: isDark,
+                    badgeCount: totalUnread,
+                  ),
+                  _buildNavItem(
+                    index: 1,
+                    icon: Icons.phone_outlined,
+                    activeIcon: Icons.phone_rounded,
+                    label: 'Calls',
+                    isDark: isDark,
+                  ),
+                  _buildNavItem(
+                    index: 2,
+                    icon: Icons.people_outline_rounded,
+                    activeIcon: Icons.people_rounded,
+                    label: 'Contacts',
+                    isDark: isDark,
+                  ),
+                  _buildNavItem(
+                    index: 3,
+                    icon: Icons.person_outline_rounded,
+                    activeIcon: Icons.person_rounded,
+                    label: 'Profile',
+                    isDark: isDark,
+                  ),
+                ],
+              ),
             ),
           ),
         ),

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../config.dart';
+import '../../../../core/widgets/reusable_app_bars.dart';
 import '../../data/providers/call_provider.dart';
 import '../../data/services/rtc_call_service.dart';
 import 'audio_call_screen.dart';
@@ -155,10 +156,12 @@ class _RtcConnectionScreenState extends ConsumerState<RtcConnectionScreen> {
 
     return Scaffold(
       backgroundColor: const Color(0xFF0F172A),
-      appBar: AppBar(
-        title: const Text('Odoo Voice Call (Buddy)', style: TextStyle(fontWeight: FontWeight.bold)),
+      appBar: ReusableAppBars.standard(
+        context: context,
+        title: 'Odoo Voice Call Portal',
+        showBackButton: true,
         backgroundColor: const Color(0xFF1E293B),
-        elevation: 0,
+        foregroundColor: Colors.white,
         actions: [
           IconButton(
             tooltip: 'Live Diagnostics',

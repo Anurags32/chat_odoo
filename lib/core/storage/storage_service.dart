@@ -606,6 +606,23 @@ class StorageService {
     await (await _ensurePrefs())?.remove('$_cachedMessagesPrefix$keyId');
   }
 
+  Future<void> clearCachedGroupMessages(int channelId) async {
+    await (await _ensurePrefs())?.remove('$_cachedGroupMessagesPrefix$channelId');
+  }
+
+  /// Local-only Clear Chat watermark: messages with `id <= watermark` are hidden
+  /// from the local chat viewport until newer messages arrive (never alters Odoo DB).
+  Future<void> setChannelClearedBeforeId(int channelId, int messageId) async {
+    await (await _ensurePrefs())?.setInt(
+      'chat_cleared_before_$channelId',
+      messageId,
+    );
+  }
+
+  Future<int> getChannelClearedBeforeId(int channelId) async {
+    return (await _ensurePrefs())?.getInt('chat_cleared_before_$channelId') ?? 0;
+  }
+
   // ── Call History Caching ──────────────────────────────────────────────────
   Future<void> saveCallRecord(Map<String, dynamic> callJson) async {
     try {
@@ -639,6 +656,7 @@ class StorageService {
     final onboardingDone = await isOnboardingComplete();
     final isDark = await isDarkMode();
     final themeMode = await getThemeModePreference();
+    final savedFcmToken = await getFcmToken();
 
     _cachedToken = null;
     _cachedSessionCookie = null;
@@ -650,10 +668,13 @@ class StorageService {
     final prefs = await _ensurePrefs();
     final success = await prefs?.clear() ?? true;
 
-    // Retain non-auth device preferences & server endpoint
+    // Retain non-auth device preferences, device FCM token & server endpoint
     await setOnboardingComplete(onboardingDone);
     await setDarkMode(isDark);
     await setThemeModePreference(themeMode);
+    if (savedFcmToken != null && savedFcmToken.isNotEmpty) {
+      await saveFcmToken(savedFcmToken);
+    }
     if (preserveServerConfig && savedServer != null && savedServer.isNotEmpty) {
       await saveServerConfig(serverUrl: savedServer, database: savedDb ?? '');
     }

@@ -4,6 +4,9 @@ import 'package:go_router/go_router.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/utils/date_time_utils.dart';
 import '../../../../core/widgets/empty_state_widget.dart';
+import '../../../../core/widgets/reusable_app_bars.dart';
+import '../../../../core/widgets/reusable_error_widgets.dart';
+import '../../../../core/widgets/reusable_loading_widgets.dart';
 import '../../../../core/widgets/skeleton_loader.dart';
 import '../../../../core/widgets/user_avatar_widget.dart';
 import '../../../auth/data/providers/auth_api_provider.dart';
@@ -53,22 +56,35 @@ class ChatsTab extends ConsumerStatefulWidget {
 }
 
 class _ChatsTabState extends ConsumerState<ChatsTab> {
+  static const int _pageSize = 25;
   final TextEditingController _searchController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
   String _searchQuery = '';
   int _selectedFilterIndex = 0; // 0: All, 1: Unread, 2: Direct, 3: Groups
   bool _viewingArchived = false;
+  int _visibleLimit = _pageSize;
 
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_onScroll);
     Future.microtask(() {
       ref.read(usersApiProvider.notifier).fetchUsers();
       ref.read(groupApiProvider.notifier).fetchAllGroups();
     });
   }
 
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final max = _scrollController.position.maxScrollExtent;
+    if (max > 0 && _scrollController.offset >= max - 200) {
+      setState(() => _visibleLimit += _pageSize);
+    }
+  }
+
   @override
   void dispose() {
+    _scrollController.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -454,24 +470,33 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
     final String? blockingError =
         allItems.isEmpty ? (usersState.error ?? groupState.error) : null;
 
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      appBar: AppBar(
-        leading: _viewingArchived
-            ? IconButton(
-                icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: () => setState(() => _viewingArchived = false),
-              )
-            : null,
-        title: Text(_viewingArchived ? 'Archived Chats' : 'Chats'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.group_add_outlined),
-            tooltip: 'Create Group',
-            onPressed: _showCreateGroupDialog,
-          ),
-        ],
-      ),
+    final pagedCount = visibleItems.length > _visibleLimit
+        ? _visibleLimit
+        : visibleItems.length;
+    final hasMorePages = visibleItems.length > pagedCount;
+
+    return PopScope(
+      canPop: !_viewingArchived,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _viewingArchived) {
+          setState(() => _viewingArchived = false);
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        appBar: ReusableAppBars.standard(
+          context: context,
+          title: _viewingArchived ? 'Archived Chats' : 'Chats',
+          showBackButton: _viewingArchived,
+          onBack: () => setState(() => _viewingArchived = false),
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.group_add_outlined),
+              tooltip: 'Create Group',
+              onPressed: _showCreateGroupDialog,
+            ),
+          ],
+        ),
       floatingActionButton: FloatingActionButton(
         heroTag: 'chats_tab_fab',
         onPressed: () => _showNewChatDialog(usersState.users),
@@ -595,45 +620,18 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
             child: isLoading
                 ? const ChatListSkeleton()
                 : blockingError != null
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(
-                            Icons.cloud_off_rounded,
-                            size: 52,
-                            color: AppColors.error,
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            blockingError,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: isDark
-                                  ? AppColors.darkTextPrimary
-                                  : AppColors.lightTextPrimary,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                          ElevatedButton.icon(
-                            onPressed: () {
-                              ref.read(usersApiProvider.notifier).fetchUsers();
-                              ref
-                                  .read(groupApiProvider.notifier)
-                                  .fetchAllGroups();
-                            },
-                            icon: const Icon(Icons.refresh_rounded),
-                            label: const Text('Retry'),
-                          ),
-                        ],
-                      ),
-                    ),
+                ? ReusableErrorWidgets.errorState(
+                    context: context,
+                    title: 'Could Not Load Conversations',
+                    message: blockingError,
+                    onRetry: () {
+                      ref.read(usersApiProvider.notifier).fetchUsers();
+                      ref.read(groupApiProvider.notifier).fetchAllGroups();
+                    },
                   )
                 : RefreshIndicator(
                     onRefresh: () async {
+                      setState(() => _visibleLimit = _pageSize);
                       await Future.wait([
                         ref.read(usersApiProvider.notifier).fetchUsers(),
                         ref.read(groupApiProvider.notifier).fetchAllGroups(),
@@ -676,18 +674,26 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
                             ],
                           )
                         : ListView.builder(
+                            controller: _scrollController,
                             padding: const EdgeInsets.fromLTRB(16, 4, 16, 84),
-                            itemCount: visibleItems.length,
-                            itemBuilder: (context, index) =>
-                                _buildConversationTile(
-                                  visibleItems[index],
-                                  isDark,
-                                ),
+                            itemCount: pagedCount + (hasMorePages ? 1 : 0),
+                            itemBuilder: (context, index) {
+                              if (hasMorePages && index == pagedCount) {
+                                return ReusableLoadingWidgets.paginationFooter(
+                                  label: 'Loading more conversations...',
+                                );
+                              }
+                              return _buildConversationTile(
+                                visibleItems[index],
+                                isDark,
+                              );
+                            },
                           ),
                   ),
           ),
         ],
       ),
+    ),
     );
   }
 

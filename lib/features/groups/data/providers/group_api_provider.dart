@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/network/odoo_bus_service.dart';
 import '../../../../core/storage/storage_service.dart';
+import '../../../chat/data/repositories/reaction_repository.dart';
 import '../../../chat/data/services/odoo_discuss_service.dart';
 import '../../../chat/domain/models/channel_model.dart';
 import '../../domain/models/group_model.dart';
@@ -231,12 +233,14 @@ class GroupNotifier extends StateNotifier<GroupState> {
 class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
   final GroupApiService _groupApiService;
   final OdooDiscussService _discussService;
+  final ReactionRepository _reactionRepository;
   final StorageService _storage;
 
   StreamSubscription<OdooBusMessageEvent>? _msgSub;
   StreamSubscription<OdooTypingEvent>? _typingSub;
   StreamSubscription<OdooReactionEvent>? _reactionSub;
   StreamSubscription<OdooMessageUpdateEvent>? _updateSub;
+  final Map<int, CancelToken> _activeUploadTokens = {};
   final Map<int, String> _activeTypers = {};
   final Map<int, Timer> _typerTimers = {};
   Timer? _outgoingTypingDebounce;
@@ -247,8 +251,10 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
   GroupMessagesNotifier(
     this._groupApiService, {
     OdooDiscussService? discussService,
+    ReactionRepository? reactionRepository,
     StorageService? storage,
   }) : _discussService = discussService ?? OdooDiscussService(),
+       _reactionRepository = reactionRepository ?? ReactionRepository(),
        _storage = storage ?? StorageService.instance,
        super(GroupMessagesState()) {
     _hydrateIdentity();
@@ -375,10 +381,14 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
             .map((m) => m.toChatMessageModel(channelId: channelId))
             .toList(),
       );
+      final clearedBefore = await _storage.getChannelClearedBeforeId(channelId);
+      final visible = clearedBefore > 0
+          ? msgs.where((m) => m.id <= 0 || m.id > clearedBefore).toList()
+          : msgs;
       state = state.copyWith(
-        messages: msgs,
+        messages: visible,
         isLoading: false,
-        hasMoreHistory: msgs.length >= 20,
+        hasMoreHistory: visible.length >= 20,
         error: null,
       );
 
@@ -565,11 +575,15 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
       error: null,
     );
 
+    final cancelToken = CancelToken();
+    _activeUploadTokens[tempId] = cancelToken;
+
     final response = await _groupApiService.sendGroupMessage(
       channelId: channelId,
       body: body,
       attachments: attachments,
       parentId: replyToId,
+      cancelToken: cancelToken,
       onSendProgress: (sent, total) {
         if (!mounted || total <= 0) return;
         _updateMessageById(
@@ -578,6 +592,7 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
         );
       },
     );
+    _activeUploadTokens.remove(tempId);
 
     if (!mounted) return response.success;
 
@@ -644,6 +659,33 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
     }
   }
 
+  void cancelUpload(int tempId) {
+    final token = _activeUploadTokens.remove(tempId);
+    if (token != null && !token.isCancelled) {
+      token.cancel('Upload cancelled by user');
+    }
+    _updateMessageById(
+      tempId,
+      (m) => m.copyWith(deliveryStatus: 'failed', clearUploadProgress: true),
+    );
+    state = state.copyWith(isSending: false, error: 'Upload cancelled.');
+  }
+
+  Future<void> clearChatHistoryLocally() async {
+    final channelId = state.currentGroupId;
+    if (channelId == null) return;
+    final maxId = state.messages
+        .where((m) => m.id > 0)
+        .fold<int>(0, (prev, m) => m.id > prev ? m.id : prev);
+    if (maxId > 0) {
+      await _storage.setChannelClearedBeforeId(channelId, maxId);
+    }
+    await _storage.clearCachedGroupMessages(channelId);
+    if (mounted) {
+      state = state.copyWith(messages: const [], hasMoreHistory: false);
+    }
+  }
+
   Future<bool> retryFailedMessage(int tempId) async {
     final channelId = state.currentGroupId;
     if (channelId == null) return false;
@@ -666,54 +708,53 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
   Future<bool> toggleReaction(int messageId, String emoji) async {
     final idx = state.messages.indexWhere((m) => m.id == messageId);
     if (idx == -1) return false;
+    if (_reactionRepository.isRequestInFlight(messageId, emoji)) {
+      return false;
+    }
+
     final original = state.messages[idx];
     final myId = _myPartnerId ?? -1;
     final myName = _myName ?? 'You';
 
-    final details = Map<String, MessageReactionDetail>.from(
-      original.reactionDetails,
+    final toggled = ReactionRepository.applyOptimisticToggle(
+      message: original,
+      emoji: emoji,
+      myPartnerId: myId,
+      myName: myName,
     );
-    original.reactions.forEach((k, v) {
-      details.putIfAbsent(k, () => MessageReactionDetail(emoji: k, count: v));
-    });
 
-    final existing = details[emoji];
-    final alreadyReacted = existing != null && existing.partnerIds.contains(myId);
-    final isAdding = !alreadyReacted;
+    _updateMessageById(messageId, (_) => toggled.updatedMessage);
 
-    if (isAdding) {
-      details[emoji] = MessageReactionDetail(
+    if (messageId > 0) {
+      final res = await _reactionRepository.toggleReaction(
+        messageId: messageId,
         emoji: emoji,
-        count: (existing?.count ?? 0) + 1,
-        partnerIds: [...(existing?.partnerIds ?? const []), myId],
-        partnerNames: [...(existing?.partnerNames ?? const []), myName],
+        currentlyReacted: !toggled.isAdding,
       );
-    } else {
-      final newCount = (existing.count - 1).clamp(0, 9999);
-      if (newCount <= 0) {
-        details.remove(emoji);
-      } else {
-        details[emoji] = existing.copyWith(
-          count: newCount,
-          partnerIds: List<int>.from(existing.partnerIds)..remove(myId),
-          partnerNames: List<String>.from(existing.partnerNames)..remove(myName),
+      if (!mounted) return res.success;
+      if (!res.success) {
+        _updateMessageById(messageId, (_) => original);
+        state = state.copyWith(
+          error: res.message ?? 'Could not update reaction',
+        );
+        return false;
+      }
+      final serverReactions = res.data?.serverReactions;
+      if (serverReactions != null) {
+        _updateMessageById(
+          messageId,
+          (m) => m.copyWith(reactionDetails: serverReactions),
         );
       }
     }
 
-    _updateMessageById(messageId, (m) => m.copyWith(reactionDetails: details));
-
-    if (messageId > 0) {
-      final res = await _discussService.toggleReaction(
-        messageId: messageId,
-        emoji: emoji,
-        add: isAdding,
+    if (state.currentGroupId != null) {
+      unawaited(
+        _storage.cacheGroupMessages(
+          state.currentGroupId!,
+          state.messages.map((m) => m.toJson()).toList(),
+        ),
       );
-      if (!res.success && mounted) {
-        _updateMessageById(messageId, (_) => original);
-        state = state.copyWith(error: res.message);
-        return false;
-      }
     }
     return true;
   }
@@ -881,6 +922,10 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
 
   @override
   void dispose() {
+    for (final token in _activeUploadTokens.values) {
+      if (!token.isCancelled) token.cancel('disposed');
+    }
+    _activeUploadTokens.clear();
     _msgSub?.cancel();
     _typingSub?.cancel();
     _reactionSub?.cancel();
@@ -903,5 +948,9 @@ final groupApiProvider = StateNotifierProvider<GroupNotifier, GroupState>((
 final groupMessagesProvider =
     StateNotifierProvider<GroupMessagesNotifier, GroupMessagesState>((ref) {
       final groupApiService = ref.watch(groupApiServiceProvider);
-      return GroupMessagesNotifier(groupApiService);
+      final reactionRepo = ref.watch(reactionRepositoryProvider);
+      return GroupMessagesNotifier(
+        groupApiService,
+        reactionRepository: reactionRepo,
+      );
     });

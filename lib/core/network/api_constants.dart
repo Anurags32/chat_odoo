@@ -1,4 +1,5 @@
 import '../../config.dart';
+import 'attachment_url_builder.dart';
 import 'dio_client.dart';
 
 class ApiConstants {
@@ -55,9 +56,41 @@ class ApiConstants {
   static String get mailMessageToggleStar =>
       '$_serverUrl/web/dataset/call_kw/mail.message/toggle_message_starred';
 
-  static String attachmentDownloadUrl(int attachmentId) =>
-      '$_serverUrl/web/content/$attachmentId?download=true';
-  static String attachmentImageUrl(int attachmentId, {int? width, int? height}) {
+  /// Build `{BASE_URL}/web/content/{attachmentId}?access_token={token}` (exact Odoo attachment URL pattern).
+  static String buildAttachmentUrl({
+    required int attachmentId,
+    required String accessToken,
+    bool download = false,
+  }) => AttachmentUrlBuilder.buildAttachmentUrl(
+    attachmentId: attachmentId,
+    accessToken: accessToken,
+    baseUrl: _serverUrl,
+    download: download,
+  );
+
+  static String attachmentDownloadUrl(int attachmentId, {String? accessToken}) {
+    if (accessToken != null && accessToken.trim().isNotEmpty) {
+      return buildAttachmentUrl(
+        attachmentId: attachmentId,
+        accessToken: accessToken,
+        download: true,
+      );
+    }
+    return '$_serverUrl/web/content/$attachmentId?download=true';
+  }
+
+  static String attachmentImageUrl(
+    int attachmentId, {
+    String? accessToken,
+    int? width,
+    int? height,
+  }) {
+    if (accessToken != null && accessToken.trim().isNotEmpty) {
+      return buildAttachmentUrl(
+        attachmentId: attachmentId,
+        accessToken: accessToken,
+      );
+    }
     if (width != null && height != null) {
       return '$_serverUrl/web/image/$attachmentId/${width}x$height';
     }
@@ -83,6 +116,7 @@ class ApiConstants {
   static const String users = '/chat/users';
   static const String createChannel = '/chat/channel';
   static const String sendMessage = '/chat/send';
+  static const String messageReaction = '/chat/message/reaction';
 
   // Group endpoints
   static const String createGroup = '/chat/group/create';

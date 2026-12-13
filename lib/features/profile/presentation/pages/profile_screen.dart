@@ -8,6 +8,7 @@ import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/theme_provider.dart';
+import '../../../../core/widgets/reusable_app_bars.dart';
 import '../../../../core/widgets/base64_avatar.dart';
 import '../../../auth/data/providers/auth_api_provider.dart';
 
@@ -115,8 +116,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 
     return Scaffold(
       backgroundColor: Colors.transparent,
-      appBar: AppBar(
-        title: const Text('Profile'),
+      appBar: ReusableAppBars.standard(
+        context: context,
+        title: 'Profile',
         actions: [
           IconButton(
             icon: const Icon(Icons.logout_rounded, color: AppColors.error),
