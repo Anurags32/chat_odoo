@@ -73,19 +73,11 @@ class AuthNotifier extends StateNotifier<AuthState> {
     }
   }
 
+  /// Always reset local auth state upon logout even if remote logout fails offline.
   Future<void> logout() async {
     state = state.copyWith(isLoading: true, error: null);
-
-    final response = await _authApiService.logout();
-
-    if (response.success) {
-      state = AuthState(); // Reset to initial state
-    } else {
-      state = state.copyWith(
-        isLoading: false,
-        error: response.message ?? 'Logout failed',
-      );
-    }
+    await _authApiService.logout();
+    state = AuthState();
   }
 
   void clearError() {
@@ -126,7 +118,7 @@ class UsersNotifier extends StateNotifier<UsersState> {
   UsersNotifier(this._authApiService) : super(UsersState());
 
   Future<void> fetchUsers() async {
-    state = state.copyWith(isLoading: true, error: null);
+    state = state.copyWith(isLoading: state.users.isEmpty, error: null);
 
     final response = await _authApiService.getUsers();
 
@@ -142,6 +134,42 @@ class UsersNotifier extends StateNotifier<UsersState> {
         error: response.message ?? 'Failed to fetch users',
       );
     }
+  }
+
+  /// Update a contact's live presence status from Odoo Bus `im_status_updated`.
+  void updateUserPresence(int partnerId, String imStatus) {
+    final idx = state.users.indexWhere((u) => u.partnerId == partnerId);
+    if (idx == -1) return;
+    final current = state.users[idx];
+    if (current.imStatus == imStatus) return;
+    final updated = List<ApiUserModel>.from(state.users);
+    updated[idx] = current.copyWith(imStatus: imStatus);
+    state = state.copyWith(users: updated);
+  }
+
+  /// Update a contact's channelId / latest activity metadata from live messages.
+  void updateUserLastActivity({
+    int? partnerId,
+    int? channelId,
+    String? lastMessagePreview,
+    DateTime? lastMessageDate,
+    int? unreadCount,
+  }) {
+    final idx = state.users.indexWhere(
+      (u) =>
+          (channelId != null && channelId > 0 && u.channelId == channelId) ||
+          (partnerId != null && partnerId > 0 && u.partnerId == partnerId),
+    );
+    if (idx == -1) return;
+    final current = state.users[idx];
+    final updated = List<ApiUserModel>.from(state.users);
+    updated[idx] = current.copyWith(
+      channelId: channelId ?? current.channelId,
+      lastMessagePreview: lastMessagePreview ?? current.lastMessagePreview,
+      lastMessageDate: lastMessageDate ?? current.lastMessageDate,
+      unreadCount: unreadCount ?? current.unreadCount,
+    );
+    state = state.copyWith(users: updated);
   }
 
   void clearError() {

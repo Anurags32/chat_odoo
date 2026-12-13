@@ -14,13 +14,17 @@ class LoginResponse {
   });
 
   factory LoginResponse.fromJson(Map<String, dynamic> json) {
-    final result = json['result'] as Map<String, dynamic>;
+    final result = (json['result'] is Map)
+        ? (json['result'] as Map).cast<String, dynamic>()
+        : json;
     return LoginResponse(
-      status: result['status'] as String,
-      userId: result['user_id'] as int,
-      userName: result['user_name'] as String,
-      sessionToken: result['session_token'] as String,
-      expiryTime: result['expiry_time'] as String,
+      status: result['status']?.toString() ?? 'success',
+      userId: (result['user_id'] is int)
+          ? result['user_id'] as int
+          : int.tryParse(result['user_id']?.toString() ?? '0') ?? 0,
+      userName: result['user_name']?.toString() ?? 'User',
+      sessionToken: result['session_token']?.toString() ?? '',
+      expiryTime: result['expiry_time']?.toString() ?? '',
     );
   }
 

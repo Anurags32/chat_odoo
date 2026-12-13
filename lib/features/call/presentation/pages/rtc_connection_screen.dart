@@ -68,9 +68,8 @@ class _RtcConnectionScreenState extends ConsumerState<RtcConnectionScreen> {
       password: _passwordController.text.trim(),
     );
 
-    setState(() => _isLoggingIn = false);
-
     if (mounted) {
+      setState(() => _isLoggingIn = false);
       if (success) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -118,9 +117,10 @@ class _RtcConnectionScreenState extends ConsumerState<RtcConnectionScreen> {
     final rtcCallService = ref.read(rtcCallServiceProvider);
 
     final joined = await rtcCallService.joinCall(channelId: channelId, isVideo: isVideo);
+    if (!mounted) return;
     setState(() => _isJoiningCall = false);
 
-    if (joined && mounted) {
+    if (joined) {
       if (isVideo) {
         Navigator.of(context).push(
           MaterialPageRoute(
@@ -217,7 +217,7 @@ class _RtcConnectionScreenState extends ConsumerState<RtcConnectionScreen> {
                           const SizedBox(height: 3),
                           Text(
                             isAuthenticated
-                                ? 'Cookie: session_id=${odooApi.sessionCookie!.substring(0, 8)}...'
+                                ? 'Session active (cookie stored securely)'
                                 : 'Enter credentials to connect',
                             style: const TextStyle(
                               color: Color(0xFF94A3B8),
@@ -265,7 +265,7 @@ class _RtcConnectionScreenState extends ConsumerState<RtcConnectionScreen> {
                 controller: _loginController,
                 label: 'Login Email / Username',
                 icon: Icons.person_rounded,
-                hint: 'buddy@example.com',
+                hint: 'user@example.com',
               ),
               const SizedBox(height: 14),
 

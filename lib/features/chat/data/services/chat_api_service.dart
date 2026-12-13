@@ -1,13 +1,17 @@
 import 'package:dio/dio.dart';
-import '../../../../core/network/dio_client.dart';
 import '../../../../core/network/api_constants.dart';
+import '../../../../core/network/api_error_handler.dart';
 import '../../../../core/network/api_response.dart';
+import '../../../../core/network/dio_client.dart';
 import '../../domain/models/channel_model.dart';
 
 class ChatApiService {
-  final DioClient _dioClient = DioClient.instance;
+  final DioClient _dioClient;
 
-  // Create or Get Channel
+  ChatApiService({DioClient? dioClient})
+    : _dioClient = dioClient ?? DioClient.instance;
+
+  /// Create or get a direct 1-to-1 channel with [partnerId].
   Future<ApiResponse<ChannelResponse>> createChannel({
     required int partnerId,
     int? channelId,
@@ -16,7 +20,7 @@ class ChatApiService {
       final payload = <String, dynamic>{
         'partner_id': partnerId,
         // Backend Odoo controller requires 'channel_id' key to be present;
-        // if omitted, it defaults to '' and does ('id', 'in', ''.split(',')) -> [''] which breaks PostgreSQL.
+        // if omitted, it defaults to '' and breaks PostgreSQL domain parsing.
         'channel_id': (channelId != null && channelId > 0) ? channelId : null,
       };
 
@@ -25,27 +29,34 @@ class ChatApiService {
         data: payload,
       );
 
-      if (response.statusCode == 200) {
-        final channelResponse = ChannelResponse.fromJson(response.data);
-
+      if (response.statusCode == 200 && response.data is Map<String, dynamic>) {
+        final data = response.data as Map<String, dynamic>;
+        if (data['channel'] == null) {
+          return ApiResponse.error(
+            ApiErrorHandler.extractBodyMessage(data) ??
+                'Invalid channel response from server',
+            statusCode: response.statusCode,
+          );
+        }
+        final channelResponse = ChannelResponse.fromJson(data);
         return ApiResponse.success(
           channelResponse,
-          message: 'Channel created successfully',
+          message: 'Channel loaded successfully',
           statusCode: response.statusCode,
         );
       } else {
         return ApiResponse.error(
-          'Failed to create channel',
+          ApiErrorHandler.extractBodyMessage(response.data) ??
+              'Failed to open conversation',
           statusCode: response.statusCode,
         );
       }
     } on DioException catch (e) {
-      final msg = e.response?.data is Map
-          ? (e.response?.data['error']?.toString() ??
-                e.response?.data['message']?.toString())
-          : null;
       return ApiResponse.error(
-        msg ?? 'Network error occurred',
+        ApiErrorHandler.extractDioMessage(
+          e,
+          fallback: 'Failed to open conversation',
+        ),
         statusCode: e.response?.statusCode,
       );
     } catch (e) {
@@ -53,16 +64,23 @@ class ChatApiService {
     }
   }
 
-  // Send Message
+  /// Send a direct message (text and/or attachments) with optional reply parent ID
+  /// and upload progress callback.
   Future<ApiResponse<SendMessageResponse>> sendMessage({
     required int channelId,
     required String body,
     List<MessageAttachment>? attachments,
+    int? parentId,
+    ProgressCallback? onSendProgress,
+    CancelToken? cancelToken,
   }) async {
     try {
-      final data = {'channel_id': channelId, 'body': body};
+      final data = <String, dynamic>{
+        'channel_id': channelId,
+        'body': body,
+        if (parentId != null && parentId > 0) 'parent_id': parentId,
+      };
 
-      // Add attachments if provided
       if (attachments != null && attachments.isNotEmpty) {
         data['attachments'] = attachments.map((a) => a.toJson()).toList();
       }
@@ -70,11 +88,20 @@ class ChatApiService {
       final response = await _dioClient.post(
         ApiConstants.sendMessage,
         data: data,
+        onSendProgress: onSendProgress,
+        cancelToken: cancelToken,
       );
 
-      if (response.statusCode == 200) {
-        final sendMessageResponse = SendMessageResponse.fromJson(response.data);
-
+      if (response.statusCode == 200 && response.data is Map<String, dynamic>) {
+        final respData = response.data as Map<String, dynamic>;
+        if (respData['success'] == false) {
+          return ApiResponse.error(
+            ApiErrorHandler.extractBodyMessage(respData) ??
+                'Failed to send message',
+            statusCode: response.statusCode,
+          );
+        }
+        final sendMessageResponse = SendMessageResponse.fromJson(respData);
         return ApiResponse.success(
           sendMessageResponse,
           message: 'Message sent successfully',
@@ -82,13 +109,17 @@ class ChatApiService {
         );
       } else {
         return ApiResponse.error(
-          'Failed to send message',
+          ApiErrorHandler.extractBodyMessage(response.data) ??
+              'Failed to send message',
           statusCode: response.statusCode,
         );
       }
     } on DioException catch (e) {
       return ApiResponse.error(
-        e.response?.data['message'] ?? 'Network error occurred',
+        ApiErrorHandler.extractDioMessage(
+          e,
+          fallback: 'Failed to send message',
+        ),
         statusCode: e.response?.statusCode,
       );
     } catch (e) {

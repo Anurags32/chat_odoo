@@ -1,10 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:intl/intl.dart';
+import 'package:go_router/go_router.dart';
+import '../../../../core/router/app_router.dart';
+import '../../../../core/storage/storage_service.dart';
 import '../../../../core/theme/app_colors.dart';
+import '../../../../core/utils/date_time_utils.dart';
 import '../../../../core/widgets/empty_state_widget.dart';
+import '../../../call/data/models/call_model.dart';
+import '../../../chat/data/providers/conversations_provider.dart';
 import '../../../chat/domain/models/channel_model.dart';
+import '../../../chat/presentation/pages/shared_media_screen.dart';
 import '../../../chat/presentation/widgets/chat_input.dart';
+import '../../../chat/presentation/widgets/forward_message_sheet.dart';
 import '../../../chat/presentation/widgets/message_bubble.dart';
 import '../../data/providers/group_api_provider.dart';
 import '../../domain/models/group_model.dart';
@@ -28,17 +35,37 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
   String _searchQuery = '';
   bool _showScrollToBottom = false;
   ChatMessageModel? _replyingToMessage;
+  ChatMessageModel? _editingMessage;
+  int? _myPartnerId;
+  int _prevCount = 0;
+
+  String get _convKey =>
+      ConversationsMetaState.groupKey(widget.group.channelId);
 
   @override
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
 
-    Future.microtask(() {
+    Future.microtask(() async {
+      _myPartnerId = await StorageService.instance.getPartnerId();
       if (!mounted) return;
-      ref
+      await ref
           .read(groupMessagesProvider.notifier)
           .loadMessages(widget.group.channelId);
+      if (!mounted) return;
+      final msgs = ref.read(groupMessagesProvider).messages;
+      final lastId = msgs.isNotEmpty ? msgs.last.id : null;
+      ref
+          .read(conversationsMetaProvider.notifier)
+          .setActiveChannel(
+            widget.group.channelId,
+            convKey: _convKey,
+            lastMessageId: (lastId != null && lastId > 0) ? lastId : null,
+          );
+      ref
+          .read(groupApiProvider.notifier)
+          .clearGroupUnread(widget.group.channelId);
     });
   }
 
@@ -51,11 +78,20 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     super.dispose();
   }
 
+  void _cleanupOnExit() {
+    ref.read(conversationsMetaProvider.notifier).setActiveChannel(null);
+    ref.read(groupMessagesProvider.notifier).clearMessages();
+  }
+
   void _onScroll() {
     if (!_scrollController.hasClients) return;
-    final shouldShow = _scrollController.offset > 200;
+    final pos = _scrollController.position;
+    final shouldShow = pos.pixels > 200;
     if (shouldShow != _showScrollToBottom) {
       setState(() => _showScrollToBottom = shouldShow);
+    }
+    if (pos.pixels >= pos.maxScrollExtent - 200 && pos.maxScrollExtent > 0) {
+      ref.read(groupMessagesProvider.notifier).loadOlderMessages();
     }
   }
 
@@ -63,79 +99,166 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     if (_scrollController.hasClients) {
       _scrollController.animateTo(
         0.0,
-        duration: const Duration(milliseconds: 300),
+        duration: const Duration(milliseconds: 280),
         curve: Curves.easeOut,
       );
     }
   }
 
-  void _sendMessage() async {
+  Future<void> _handleSendOrEdit() async {
     final text = _messageController.text.trim();
     if (text.isEmpty) return;
 
+    if (_editingMessage != null) {
+      final id = _editingMessage!.id;
+      _messageController.clear();
+      setState(() => _editingMessage = null);
+      await ref.read(groupMessagesProvider.notifier).editMessage(id, text);
+      return;
+    }
+
+    final reply = _replyingToMessage;
     _messageController.clear();
     setState(() => _replyingToMessage = null);
 
-    final success = await ref
+    final ok = await ref
         .read(groupMessagesProvider.notifier)
-        .sendMessage(channelId: widget.group.channelId, body: text);
+        .sendMessage(
+          channelId: widget.group.channelId,
+          body: text,
+          replyToText: reply?.cleanBody.isNotEmpty == true
+              ? reply!.cleanBody
+              : reply?.attachments.firstOrNull?.filename,
+          replyToAuthor: reply?.author.name,
+          replyToId: reply?.id,
+        );
 
-    if (success) {
+    if (ok) {
+      ref
+          .read(conversationsMetaProvider.notifier)
+          .recordSummary(
+            convKey: _convKey,
+            preview: 'You: $text',
+            timestamp: DateTime.now(),
+            senderName: 'You',
+            channelId: widget.group.channelId,
+          );
       _scrollToBottom();
-    } else if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Failed to send group message'),
-          backgroundColor: AppColors.error,
-        ),
-      );
     }
   }
 
-  void _sendAttachment(MessageAttachment attachment, {String? caption}) async {
+  Future<void> _sendAttachment(
+    MessageAttachment attachment, {
+    String? caption,
+  }) async {
+    final reply = _replyingToMessage;
     setState(() => _replyingToMessage = null);
 
-    final success = await ref
+    final ok = await ref
         .read(groupMessagesProvider.notifier)
         .sendMessage(
           channelId: widget.group.channelId,
           body: caption ?? '',
           attachments: [attachment],
+          replyToText: reply?.cleanBody,
+          replyToAuthor: reply?.author.name,
+          replyToId: reply?.id,
         );
-
-    if (success) {
+    if (ok) {
+      ref
+          .read(conversationsMetaProvider.notifier)
+          .recordSummary(
+            convKey: _convKey,
+            preview: 'You: 📎 ${attachment.filename}',
+            timestamp: DateTime.now(),
+            senderName: 'You',
+            channelId: widget.group.channelId,
+          );
       _scrollToBottom();
-    } else if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Failed to send attachment'),
-          backgroundColor: AppColors.error,
+    }
+  }
+
+  Future<void> _sendMultipleAttachments(
+    List<MessageAttachment> attachments,
+  ) async {
+    for (final att in attachments) {
+      await _sendAttachment(att);
+    }
+  }
+
+  void _confirmDelete(int messageId) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete Message?'),
+        content: const Text(
+          'This will remove the message in Odoo according to group permissions.',
         ),
-      );
-    }
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              ref.read(groupMessagesProvider.notifier).deleteMessage(messageId);
+            },
+            child: const Text(
+              'Delete',
+              style: TextStyle(color: AppColors.error),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
-  bool _isSameDay(DateTime d1, DateTime d2) {
-    return d1.year == d2.year && d1.month == d2.month && d1.day == d2.day;
-  }
-
-  String _formatDateSeparator(DateTime date) {
-    final now = DateTime.now();
-    if (_isSameDay(date, now)) return 'Today';
-    if (_isSameDay(date, now.subtract(const Duration(days: 1)))) {
-      return 'Yesterday';
-    }
-    return DateFormat('MMMM d, yyyy').format(date);
+  void _startGroupCall(GroupModel liveGroup, CallType type) {
+    final memberNames =
+        liveGroup.members?.map((m) => m.name).toList() ?? <String>[];
+    context.push(
+      AppRouter.groupCall,
+      extra: {
+        'channel_id': liveGroup.channelId,
+        'channel_name': liveGroup.name,
+        'call_type': type,
+        'members': memberNames,
+      },
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final messagesState = ref.watch(groupMessagesProvider);
+    final groupsState = ref.watch(groupApiProvider);
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    final chatMessages = messagesState.messages
-        .map((m) => m.toChatMessageModel())
-        .toList();
+    final liveGroup = groupsState.groups.firstWhere(
+      (g) => g.channelId == widget.group.channelId,
+      orElse: () => widget.group,
+    );
+
+    ref.listen<GroupMessagesState>(groupMessagesProvider, (prev, next) {
+      if (next.error != null && next.error != prev?.error) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(next.error!),
+            backgroundColor: AppColors.error,
+          ),
+        );
+        ref.read(groupMessagesProvider.notifier).clearError();
+      }
+      if (next.messages.length > _prevCount && _prevCount > 0) {
+        if (_scrollController.hasClients && _scrollController.offset < 150) {
+          _scrollToBottom();
+        }
+      }
+      _prevCount = next.messages.length;
+    });
+
+    final chatMessages = messagesState.messages;
+    final pinned = messagesState.pinnedMessages;
 
     final filteredMessages = _searchQuery.isEmpty
         ? chatMessages
@@ -147,28 +270,56 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
               )
               .toList();
 
-    // Reverse for reverse: true (index 0 is newest at bottom)
     final reversedMessages = filteredMessages.reversed.toList();
 
     return PopScope(
       canPop: true,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) {
-          ref.read(groupMessagesProvider.notifier).clearMessages();
-        }
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _cleanupOnExit();
       },
       child: Scaffold(
         backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
-        appBar: _buildAppBar(isDark),
+        appBar: _buildAppBar(liveGroup, messagesState, isDark),
         body: Stack(
           children: [
             Column(
               children: [
+                if (pinned.isNotEmpty && !_isSearching)
+                  _buildPinnedBanner(pinned.last, isDark),
                 Expanded(
                   child: messagesState.isLoading && chatMessages.isEmpty
                       ? const Center(
                           child: CircularProgressIndicator(
                             color: AppColors.primary,
+                          ),
+                        )
+                      : messagesState.error != null && chatMessages.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.error_outline_rounded,
+                                  size: 48,
+                                  color: AppColors.error,
+                                ),
+                                const SizedBox(height: 12),
+                                Text(
+                                  messagesState.error!,
+                                  textAlign: TextAlign.center,
+                                ),
+                                const SizedBox(height: 14),
+                                ElevatedButton.icon(
+                                  onPressed: () => ref
+                                      .read(groupMessagesProvider.notifier)
+                                      .loadMessages(widget.group.channelId),
+                                  icon: const Icon(Icons.refresh_rounded),
+                                  label: const Text('Retry'),
+                                ),
+                              ],
+                            ),
                           ),
                         )
                       : filteredMessages.isEmpty
@@ -179,31 +330,62 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
                               : 'No Group Messages Yet',
                           subtitle: _searchQuery.isNotEmpty
                               ? 'No messages match "$_searchQuery"'
-                              : 'Send the first message to ${widget.group.name}!',
+                              : 'Send the first message to ${liveGroup.name}!',
                         )
-                      : _buildReverseMessagesList(reversedMessages, isDark),
+                      : _buildReverseMessagesList(
+                          reversedMessages,
+                          messagesState,
+                          isDark,
+                        ),
                 ),
+
+                if (messagesState.typingNames.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 6,
+                    ),
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      messagesState.typingNames.length == 1
+                          ? '${messagesState.typingNames.first} is typing...'
+                          : '${messagesState.typingNames.take(2).join(', ')} are typing...',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontStyle: FontStyle.italic,
+                        color: AppColors.online,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+
                 ChatInput(
                   controller: _messageController,
-                  enabled: !messagesState.isSending,
+                  enabled: !messagesState.isLoading,
                   replyingToMessage: _replyingToMessage,
                   onCancelReply: () =>
                       setState(() => _replyingToMessage = null),
-                  onSend: _sendMessage,
+                  editingMessage: _editingMessage,
+                  onCancelEdit: () {
+                    _messageController.clear();
+                    setState(() => _editingMessage = null);
+                  },
+                  onTypingChanged: (hasText) => ref
+                      .read(groupMessagesProvider.notifier)
+                      .onUserTypingChanged(hasText),
+                  onSend: _handleSendOrEdit,
                   onSendAttachment: _sendAttachment,
+                  onSendMultipleAttachments: _sendMultipleAttachments,
                 ),
               ],
             ),
-
             if (_showScrollToBottom)
               Positioned(
                 right: 16,
-                bottom: 80,
+                bottom: 84,
                 child: FloatingActionButton.small(
                   heroTag: 'group_scroll_to_bottom_fab',
-                  backgroundColor: isDark
-                      ? AppColors.darkSurface
-                      : Colors.white,
+                  backgroundColor: isDark ? AppColors.darkSurface : Colors.white,
                   elevation: 4,
                   onPressed: _scrollToBottom,
                   child: const Icon(
@@ -219,13 +401,67 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     );
   }
 
-  PreferredSizeWidget _buildAppBar(bool isDark) {
+  Widget _buildPinnedBanner(ChatMessageModel pinnedMsg, bool isDark) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.darkSurface : AppColors.lightSurface,
+        border: Border(
+          bottom: BorderSide(
+            color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.push_pin_rounded, size: 16, color: AppColors.primary),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Pinned by ${pinnedMsg.author.name}',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.primary,
+                  ),
+                ),
+                Text(
+                  pinnedMsg.cleanBody.isNotEmpty
+                      ? pinnedMsg.cleanBody
+                      : (pinnedMsg.attachments.isNotEmpty
+                            ? '📎 ${pinnedMsg.attachments.first.filename}'
+                            : ''),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: isDark
+                        ? AppColors.darkTextSecondary
+                        : AppColors.lightTextSecondary,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  PreferredSizeWidget _buildAppBar(
+    GroupModel liveGroup,
+    GroupMessagesState messagesState,
+    bool isDark,
+  ) {
     if (_isSearching) {
       return AppBar(
         elevation: 0,
-        backgroundColor: isDark
-            ? AppColors.darkSurface
-            : AppColors.lightSurface,
+        backgroundColor: isDark ? AppColors.darkSurface : AppColors.lightSurface,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back_rounded),
           onPressed: () {
@@ -248,6 +484,9 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
           decoration: const InputDecoration(
             hintText: 'Search in group...',
             border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            filled: false,
           ),
           onChanged: (val) => setState(() => _searchQuery = val),
         ),
@@ -273,12 +512,18 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
       ),
       titleSpacing: 0,
       title: InkWell(
-        onTap: () {
-          Navigator.of(context).push(
+        onTap: () async {
+          final leftGroup = await Navigator.of(context).push<bool>(
             MaterialPageRoute(
-              builder: (_) => ViewMembersScreen(group: widget.group),
+              builder: (_) => ViewMembersScreen(
+                group: liveGroup,
+                messages: messagesState.messages,
+              ),
             ),
           );
+          if (leftGroup == true && mounted) {
+            Navigator.of(context).pop();
+          }
         },
         child: Row(
           children: [
@@ -289,20 +534,17 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
                 shape: BoxShape.circle,
                 gradient: AppColors.buttonGradient,
               ),
-              child: Center(
-                child: Text(
-                  widget.group.avatar ?? '👥',
-                  style: const TextStyle(fontSize: 18),
-                ),
+              child: const Center(
+                child: Icon(Icons.group_rounded, color: Colors.white, size: 20),
               ),
             ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 10),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    widget.group.name,
+                    liveGroup.name,
                     style: TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w700,
@@ -314,13 +556,19 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   Text(
-                    '${widget.group.memberCount} members',
+                    messagesState.typingNames.isNotEmpty
+                        ? '${messagesState.typingNames.first} is typing...'
+                        : '${liveGroup.memberCount} members',
                     style: TextStyle(
                       fontSize: 12,
-                      color: isDark
-                          ? AppColors.darkTextSecondary
-                          : AppColors.lightTextSecondary,
+                      color: messagesState.typingNames.isNotEmpty
+                          ? AppColors.online
+                          : (isDark
+                                ? AppColors.darkTextSecondary
+                                : AppColors.lightTextSecondary),
                     ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ],
               ),
@@ -330,56 +578,99 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
       ),
       actions: [
         IconButton(
-          icon: const Icon(Icons.search_rounded, size: 22),
-          tooltip: 'Search group messages',
-          onPressed: () => setState(() => _isSearching = true),
+          icon: const Icon(Icons.videocam_outlined, size: 23),
+          color: AppColors.accentTeal,
+          tooltip: 'Group Call',
+          onPressed: () => _startGroupCall(liveGroup, CallType.video),
         ),
-        IconButton(
-          icon: const Icon(Icons.group_outlined, size: 22),
-          tooltip: 'Group Info',
-          onPressed: () {
-            Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => ViewMembersScreen(group: widget.group),
-              ),
-            );
+        PopupMenuButton<String>(
+          icon: const Icon(Icons.more_vert_rounded),
+          onSelected: (val) async {
+            if (val == 'search') {
+              setState(() => _isSearching = true);
+            } else if (val == 'media') {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => SharedMediaScreen(
+                    title: liveGroup.name,
+                    messages: ref.read(groupMessagesProvider).messages,
+                  ),
+                ),
+              );
+            } else if (val == 'info') {
+              final left = await Navigator.of(context).push<bool>(
+                MaterialPageRoute(
+                  builder: (_) => ViewMembersScreen(
+                    group: liveGroup,
+                    messages: messagesState.messages,
+                  ),
+                ),
+              );
+              if (left == true && mounted) {
+                Navigator.of(context).pop();
+              }
+            }
           },
+          itemBuilder: (_) => const [
+            PopupMenuItem(value: 'search', child: Text('Search Messages')),
+            PopupMenuItem(
+              value: 'media',
+              child: Text('Shared Media, Docs & Starred'),
+            ),
+            PopupMenuItem(value: 'info', child: Text('Group Info & Members')),
+          ],
         ),
-        const SizedBox(width: 4),
       ],
     );
   }
 
   Widget _buildReverseMessagesList(
     List<ChatMessageModel> reversedMessages,
+    GroupMessagesState state,
     bool isDark,
   ) {
+    final total = reversedMessages.length + (state.isLoadingMore ? 1 : 0);
+
     return ListView.builder(
       controller: _scrollController,
       reverse: true,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      itemCount: reversedMessages.length,
+      itemCount: total,
       itemBuilder: (context, index) {
+        if (state.isLoadingMore && index == reversedMessages.length) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 14),
+            child: Center(
+              child: SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: AppColors.primary,
+                ),
+              ),
+            ),
+          );
+        }
+
         final message = reversedMessages[index];
+        final isMe =
+            message.isMe ??
+            (_myPartnerId != null &&
+                _myPartnerId! > 0 &&
+                message.author.id == _myPartnerId);
 
-        DateTime? msgDate;
-        try {
-          msgDate = DateTime.parse(message.date);
-        } catch (_) {}
-
+        final msgDate = message.parsedDate;
         bool showDateHeader = false;
         if (msgDate != null) {
           if (index == reversedMessages.length - 1) {
             showDateHeader = true;
           } else {
-            try {
-              final olderMsgDate = DateTime.parse(
-                reversedMessages[index + 1].date,
-              );
-              if (!_isSameDay(msgDate, olderMsgDate)) {
-                showDateHeader = true;
-              }
-            } catch (_) {}
+            final olderDate = reversedMessages[index + 1].parsedDate;
+            if (olderDate != null &&
+                !DateTimeUtils.isSameDay(msgDate, olderDate)) {
+              showDateHeader = true;
+            }
           }
         }
 
@@ -399,7 +690,7 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: Text(
-                  _formatDateSeparator(msgDate),
+                  DateTimeUtils.formatDateSeparator(msgDate),
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
@@ -411,9 +702,34 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
               ),
             MessageBubble(
               message: message,
-              isMe: message.isMe ?? false,
+              isMe: isMe,
               showSenderName: true,
-              onReply: () => setState(() => _replyingToMessage = message),
+              currentPartnerId: _myPartnerId,
+              onReply: () => setState(() {
+                _editingMessage = null;
+                _replyingToMessage = message;
+              }),
+              onForward: () => ForwardMessageSheet.show(context, message),
+              onEdit: () => setState(() {
+                _replyingToMessage = null;
+                _editingMessage = message;
+                _messageController.text = message.cleanBody;
+              }),
+              onDelete: () => _confirmDelete(message.id),
+              onPin: () => ref
+                  .read(groupMessagesProvider.notifier)
+                  .togglePinMessage(message.id),
+              onStar: () => ref
+                  .read(groupMessagesProvider.notifier)
+                  .toggleStarMessage(message.id),
+              onRetry: message.isFailed
+                  ? () => ref
+                        .read(groupMessagesProvider.notifier)
+                        .retryFailedMessage(message.id)
+                  : null,
+              onReact: (emoji) => ref
+                  .read(groupMessagesProvider.notifier)
+                  .toggleReaction(message.id, emoji),
             ),
           ],
         );

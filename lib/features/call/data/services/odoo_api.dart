@@ -152,12 +152,11 @@ class OdooApi {
           await StorageService.instance.saveUserData(
             userId: _uid ?? 1,
             userName: _userName ?? login,
-            expiryTime: '',
             partnerId: _partnerId,
           );
 
           RtcLogger.instance.log(
-            'Authentication SUCCESS: uid=$_uid partnerId=$_partnerId name=$_userName session_id=${_sessionCookie!.substring(0, _sessionCookie!.length > 10 ? 10 : _sessionCookie!.length)}...',
+            'Authentication SUCCESS: uid=$_uid partnerId=$_partnerId name=$_userName (session cookie stored securely)',
             tag: 'ODOO-API',
           );
           return true;

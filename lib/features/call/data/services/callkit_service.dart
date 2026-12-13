@@ -42,7 +42,7 @@ class CallKitService {
     final params = CallKitParams(
       id: callId.toString(),
       nameCaller: callerName,
-      appName: 'Chat Odoo',
+      appName: 'Virupaksh IT Solution',
       avatar: avatar ?? '',
       handle: callerName,
       type: callType == CallType.video ? 1 : 0, // 0: audio, 1: video
@@ -52,7 +52,7 @@ class CallKitService {
         'call_type': callType.toJson(),
         'caller_name': callerName,
       },
-      headers: <String, dynamic>{'apiKey': '123#@'},
+      headers: const <String, dynamic>{},
       android: const AndroidParams(
         isCustomNotification: false,
         isShowLogo: false,

@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:intl/intl.dart';
 import '../../../../core/theme/app_colors.dart';
+import '../../../../core/utils/date_time_utils.dart';
 import '../../../../core/widgets/empty_state_widget.dart';
 import '../../../../core/widgets/skeleton_loader.dart';
 import '../../../../core/widgets/user_avatar_widget.dart';
@@ -11,6 +11,39 @@ import '../../../auth/domain/models/api_user_model.dart';
 import '../../../groups/data/providers/group_api_provider.dart';
 import '../../../groups/domain/models/group_model.dart';
 import '../../../groups/presentation/widgets/create_group_dialog.dart';
+import '../../data/providers/conversations_provider.dart';
+
+class _ConversationItem {
+  final String key;
+  final bool isGroup;
+  final ApiUserModel? user;
+  final GroupModel? group;
+  final String title;
+  final String subtitle;
+  final DateTime? lastActivity;
+  final int unreadCount;
+  final bool isPinned;
+  final bool isMuted;
+  final bool isArchived;
+  final String? typingName;
+  final int? channelId;
+
+  const _ConversationItem({
+    required this.key,
+    required this.isGroup,
+    this.user,
+    this.group,
+    required this.title,
+    required this.subtitle,
+    this.lastActivity,
+    required this.unreadCount,
+    required this.isPinned,
+    required this.isMuted,
+    required this.isArchived,
+    this.typingName,
+    this.channelId,
+  });
+}
 
 class ChatsTab extends ConsumerStatefulWidget {
   const ChatsTab({super.key});
@@ -22,7 +55,8 @@ class ChatsTab extends ConsumerStatefulWidget {
 class _ChatsTabState extends ConsumerState<ChatsTab> {
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
-  int _selectedFilterIndex = 0; // 0: All, 1: Direct, 2: Groups
+  int _selectedFilterIndex = 0; // 0: All, 1: Unread, 2: Direct, 3: Groups
+  bool _viewingArchived = false;
 
   @override
   void initState() {
@@ -47,22 +81,6 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
     context.push('/group-chat', extra: group);
   }
 
-  String _formatTileTime(DateTime? date) {
-    if (date == null) return '';
-    final now = DateTime.now();
-    if (date.year == now.year &&
-        date.month == now.month &&
-        date.day == now.day) {
-      return DateFormat('h:mm a').format(date);
-    }
-    if (date.year == now.year &&
-        date.month == now.month &&
-        date.day == now.day - 1) {
-      return 'Yesterday';
-    }
-    return DateFormat('dd/MM/yy').format(date);
-  }
-
   void _showCreateGroupDialog() {
     showDialog(
       context: context,
@@ -70,8 +88,114 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
     );
   }
 
+  void _showConversationOptions(_ConversationItem item) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final metaNotifier = ref.read(conversationsMetaProvider.notifier);
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: isDark ? AppColors.darkSurface : AppColors.lightSurface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 14, 20, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        item.title,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: Icon(
+                  item.isPinned
+                      ? Icons.push_pin_rounded
+                      : Icons.push_pin_outlined,
+                  color: AppColors.primary,
+                ),
+                title: Text(item.isPinned ? 'Unpin Chat' : 'Pin Chat'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  metaNotifier.togglePin(item.key);
+                },
+              ),
+              ListTile(
+                leading: Icon(
+                  item.isMuted
+                      ? Icons.notifications_active_outlined
+                      : Icons.notifications_off_outlined,
+                  color: AppColors.accentOrange,
+                ),
+                title: Text(
+                  item.isMuted ? 'Unmute Notifications' : 'Mute Notifications',
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  metaNotifier.toggleMute(
+                    item.key,
+                    channelId: item.channelId,
+                  );
+                },
+              ),
+              ListTile(
+                leading: Icon(
+                  item.isArchived
+                      ? Icons.unarchive_outlined
+                      : Icons.archive_outlined,
+                  color: AppColors.accentTeal,
+                ),
+                title: Text(item.isArchived ? 'Unarchive Chat' : 'Archive Chat'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  metaNotifier.toggleArchive(item.key);
+                },
+              ),
+              if (item.unreadCount > 0)
+                ListTile(
+                  leading: const Icon(
+                    Icons.mark_chat_read_outlined,
+                    color: AppColors.success,
+                  ),
+                  title: const Text('Mark as Read'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    metaNotifier.markConversationRead(
+                      convKey: item.key,
+                      channelId: item.channelId,
+                    );
+                    if (item.isGroup && item.group != null) {
+                      ref
+                          .read(groupApiProvider.notifier)
+                          .clearGroupUnread(item.group!.channelId);
+                    }
+                  },
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   void _showNewChatDialog(List<ApiUserModel> users) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    var modalQuery = '';
 
     showModalBottomSheet(
       context: context,
@@ -81,85 +205,114 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       builder: (ctx) {
-        return DraggableScrollableSheet(
-          initialChildSize: 0.65,
-          maxChildSize: 0.9,
-          minChildSize: 0.4,
-          expand: false,
-          builder: (_, scrollController) {
-            return Column(
-              children: [
-                Container(
-                  margin: const EdgeInsets.only(top: 12),
-                  width: 40,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: isDark
-                        ? AppColors.darkBorder
-                        : AppColors.lightBorder,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.chat_rounded, color: AppColors.primary),
-                      const SizedBox(width: 10),
-                      Text(
-                        'New Direct Conversation',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w700,
-                          color: isDark
-                              ? AppColors.darkTextPrimary
-                              : AppColors.lightTextPrimary,
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            final filtered = users
+                .where(
+                  (u) =>
+                      u.name.toLowerCase().contains(modalQuery.toLowerCase()) ||
+                      (u.email ?? '').toLowerCase().contains(
+                        modalQuery.toLowerCase(),
+                      ),
+                )
+                .toList();
+            return DraggableScrollableSheet(
+              initialChildSize: 0.7,
+              maxChildSize: 0.92,
+              minChildSize: 0.4,
+              expand: false,
+              builder: (_, scrollController) {
+                return Column(
+                  children: [
+                    Container(
+                      margin: const EdgeInsets.only(top: 12),
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? AppColors.darkBorder
+                            : AppColors.lightBorder,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.chat_rounded,
+                            color: AppColors.primary,
+                          ),
+                          const SizedBox(width: 10),
+                          Text(
+                            'New Conversation',
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w700,
+                              color: isDark
+                                  ? AppColors.darkTextPrimary
+                                  : AppColors.lightTextPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                      child: TextField(
+                        onChanged: (v) => setModalState(() => modalQuery = v),
+                        decoration: const InputDecoration(
+                          hintText: 'Search contact...',
+                          prefixIcon: Icon(Icons.search_rounded, size: 20),
+                          isDense: true,
                         ),
                       ),
-                    ],
-                  ),
-                ),
-                const Divider(height: 1),
-                Expanded(
-                  child: ListView.builder(
-                    controller: scrollController,
-                    itemCount: users.length,
-                    itemBuilder: (context, index) {
-                      final u = users[index];
-                      return ListTile(
-                        leading: UserAvatarWidget(user: u, radius: 20),
-                        title: Text(
-                          u.name,
-                          style: TextStyle(
-                            fontWeight: FontWeight.w600,
-                            color: isDark
-                                ? AppColors.darkTextPrimary
-                                : AppColors.lightTextPrimary,
-                          ),
-                        ),
-                        subtitle: Text(
-                          u.isOnline ? 'Online now' : (u.email ?? 'Offline'),
-                          style: TextStyle(
-                            color: u.isOnline
-                                ? AppColors.online
-                                : (isDark
-                                      ? AppColors.darkTextSecondary
-                                      : AppColors.lightTextSecondary),
-                          ),
-                        ),
-                        trailing: const Icon(
-                          Icons.arrow_forward_ios_rounded,
-                          size: 14,
-                        ),
-                        onTap: () {
-                          Navigator.pop(ctx);
-                          _openUserChat(u);
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: ListView.builder(
+                        controller: scrollController,
+                        itemCount: filtered.length,
+                        itemBuilder: (context, index) {
+                          final u = filtered[index];
+                          return ListTile(
+                            leading: UserAvatarWidget(user: u, radius: 20),
+                            title: Text(
+                              u.name,
+                              style: TextStyle(
+                                fontWeight: FontWeight.w600,
+                                color: isDark
+                                    ? AppColors.darkTextPrimary
+                                    : AppColors.lightTextPrimary,
+                              ),
+                            ),
+                            subtitle: Text(
+                              u.isOnline
+                                  ? 'Online now'
+                                  : (u.email ?? 'Offline'),
+                              style: TextStyle(
+                                color: u.isOnline
+                                    ? AppColors.online
+                                    : (isDark
+                                          ? AppColors.darkTextSecondary
+                                          : AppColors.lightTextSecondary),
+                              ),
+                            ),
+                            trailing: const Icon(
+                              Icons.arrow_forward_ios_rounded,
+                              size: 14,
+                            ),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              _openUserChat(u);
+                            },
+                          );
                         },
-                      );
-                    },
-                  ),
-                ),
-              ],
+                      ),
+                    ),
+                  ],
+                );
+              },
             );
           },
         );
@@ -167,36 +320,150 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
     );
   }
 
+  List<_ConversationItem> _buildSortedConversations({
+    required List<ApiUserModel> users,
+    required List<GroupModel> groups,
+    required ConversationsMetaState meta,
+  }) {
+    final items = <_ConversationItem>[];
+
+    for (final g in groups) {
+      final key = ConversationsMetaState.groupKey(g.channelId);
+      final summary = meta.summaries[key];
+      final lastMsg =
+          summary?.lastMessage ??
+          (g.lastMessageInfo != null
+              ? '${g.lastMessageInfo!.authorName}: ${g.lastMessageInfo!.plainBody}'
+              : 'Tap to start messaging');
+      final lastTime = summary?.lastActivity ?? g.lastMessageTime;
+      final unread = (meta.unreadCounts[key] ?? 0) > g.unreadCount
+          ? (meta.unreadCounts[key] ?? 0)
+          : g.unreadCount;
+
+      items.add(
+        _ConversationItem(
+          key: key,
+          isGroup: true,
+          group: g,
+          title: g.name,
+          subtitle: lastMsg,
+          lastActivity: lastTime,
+          unreadCount: unread,
+          isPinned: meta.pinnedKeys.contains(key),
+          isMuted: meta.mutedKeys.contains(key),
+          isArchived: meta.archivedKeys.contains(key),
+          typingName: meta.typingByChannel[g.channelId],
+          channelId: g.channelId,
+        ),
+      );
+    }
+
+    for (final u in users) {
+      final key = ConversationsMetaState.directKey(u.partnerId);
+      final summary = meta.summaries[key];
+      final effectiveChannelId = u.channelId ?? summary?.channelId;
+      final preview =
+          summary?.lastMessage ??
+          u.lastMessagePreview ??
+          (u.isOnline ? 'Online now' : (u.email ?? 'Tap to chat'));
+      final lastTime = summary?.lastActivity ?? u.lastMessageDate;
+      final unread = (meta.unreadCounts[key] ?? 0) > u.unreadCount
+          ? (meta.unreadCounts[key] ?? 0)
+          : u.unreadCount;
+
+      items.add(
+        _ConversationItem(
+          key: key,
+          isGroup: false,
+          user: u,
+          title: u.name,
+          subtitle: preview,
+          lastActivity: lastTime,
+          unreadCount: unread,
+          isPinned: meta.pinnedKeys.contains(key),
+          isMuted: meta.mutedKeys.contains(key),
+          isArchived: meta.archivedKeys.contains(key),
+          typingName: effectiveChannelId != null
+              ? meta.typingByChannel[effectiveChannelId]
+              : null,
+          channelId: effectiveChannelId,
+        ),
+      );
+    }
+
+    // Sort: Pinned first -> Latest activity descending -> Online -> Alphabetical
+    items.sort((a, b) {
+      if (a.isPinned != b.isPinned) return a.isPinned ? -1 : 1;
+      if (a.lastActivity != null && b.lastActivity != null) {
+        final cmp = b.lastActivity!.compareTo(a.lastActivity!);
+        if (cmp != 0) return cmp;
+      } else if (a.lastActivity != null) {
+        return -1;
+      } else if (b.lastActivity != null) {
+        return 1;
+      }
+      final aOnline = a.user?.isOnline ?? false;
+      final bOnline = b.user?.isOnline ?? false;
+      if (aOnline != bOnline) return aOnline ? -1 : 1;
+      return a.title.toLowerCase().compareTo(b.title.toLowerCase());
+    });
+
+    return items;
+  }
+
   @override
   Widget build(BuildContext context) {
     final usersState = ref.watch(usersApiProvider);
     final groupState = ref.watch(groupApiProvider);
+    final meta = ref.watch(conversationsMetaProvider);
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    final users = usersState.users;
-    final groups = groupState.groups;
+    final allItems = _buildSortedConversations(
+      users: usersState.users,
+      groups: groupState.groups,
+      meta: meta,
+    );
 
-    final filteredUsers = users.where((u) {
-      final q = _searchQuery.toLowerCase();
-      return u.name.toLowerCase().contains(q) ||
-          (u.email ?? '').toLowerCase().contains(q);
+    final archivedCount = allItems.where((i) => i.isArchived).length;
+    final unreadTotal = allItems
+        .where((i) => !i.isArchived && i.unreadCount > 0)
+        .length;
+
+    final q = _searchQuery.trim().toLowerCase();
+    final visibleItems = allItems.where((item) {
+      if (_viewingArchived) {
+        if (!item.isArchived) return false;
+      } else {
+        if (item.isArchived) return false;
+      }
+      if (_selectedFilterIndex == 1 && item.unreadCount == 0) return false;
+      if (_selectedFilterIndex == 2 && item.isGroup) return false;
+      if (_selectedFilterIndex == 3 && !item.isGroup) return false;
+      if (q.isNotEmpty) {
+        final matchesTitle = item.title.toLowerCase().contains(q);
+        final matchesSub = item.subtitle.toLowerCase().contains(q);
+        final matchesEmail =
+            (item.user?.email ?? '').toLowerCase().contains(q);
+        if (!matchesTitle && !matchesSub && !matchesEmail) return false;
+      }
+      return true;
     }).toList();
 
-    final filteredGroups = groups.where((g) {
-      return g.name.toLowerCase().contains(_searchQuery.toLowerCase());
-    }).toList();
-
-    final bool showDirect =
-        _selectedFilterIndex == 0 || _selectedFilterIndex == 1;
-    final bool showGroups =
-        _selectedFilterIndex == 0 || _selectedFilterIndex == 2;
-
-    final bool isLoading = usersState.isLoading && groupState.isLoading;
+    final bool isLoading =
+        (usersState.isLoading || groupState.isLoading) && allItems.isEmpty;
+    final String? blockingError =
+        allItems.isEmpty ? (usersState.error ?? groupState.error) : null;
 
     return Scaffold(
       backgroundColor: Colors.transparent,
       appBar: AppBar(
-        title: const Text('Chats'),
+        leading: _viewingArchived
+            ? IconButton(
+                icon: const Icon(Icons.arrow_back_rounded),
+                onPressed: () => setState(() => _viewingArchived = false),
+              )
+            : null,
+        title: Text(_viewingArchived ? 'Archived Chats' : 'Chats'),
         actions: [
           IconButton(
             icon: const Icon(Icons.group_add_outlined),
@@ -207,21 +474,21 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
       ),
       floatingActionButton: FloatingActionButton(
         heroTag: 'chats_tab_fab',
-        onPressed: () => _showNewChatDialog(users),
+        onPressed: () => _showNewChatDialog(usersState.users),
         backgroundColor: AppColors.primary,
         elevation: 4,
         child: const Icon(Icons.chat_bubble_rounded, color: Colors.white),
       ),
       body: Column(
         children: [
-          // Search Field
+          // Search Bar
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
             child: TextField(
               controller: _searchController,
               onChanged: (val) => setState(() => _searchQuery = val),
               decoration: InputDecoration(
-                hintText: 'Search chats, groups, or messages...',
+                hintText: 'Search conversations or messages...',
                 prefixIcon: const Icon(Icons.search_rounded, size: 20),
                 suffixIcon: _searchQuery.isNotEmpty
                     ? IconButton(
@@ -240,29 +507,131 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
             ),
           ),
 
-          // Filter Chips (All, Direct, Groups)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-            child: Row(
-              children: [
-                _buildFilterChip(0, 'All', isDark),
-                const SizedBox(width: 8),
-                _buildFilterChip(1, 'Direct (${filteredUsers.length})', isDark),
-                const SizedBox(width: 8),
-                _buildFilterChip(
-                  2,
-                  'Groups (${filteredGroups.length})',
-                  isDark,
-                ),
-              ],
+          // Scrollable Filter Chips (responsive across narrow phones & large font scales)
+          if (!_viewingArchived)
+            SizedBox(
+              height: 40,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                children: [
+                  _buildFilterChip(0, 'All', isDark),
+                  const SizedBox(width: 8),
+                  _buildFilterChip(
+                    1,
+                    unreadTotal > 0 ? 'Unread ($unreadTotal)' : 'Unread',
+                    isDark,
+                  ),
+                  const SizedBox(width: 8),
+                  _buildFilterChip(
+                    2,
+                    'Direct (${usersState.users.length})',
+                    isDark,
+                  ),
+                  const SizedBox(width: 8),
+                  _buildFilterChip(
+                    3,
+                    'Groups (${groupState.groups.length})',
+                    isDark,
+                  ),
+                ],
+              ),
             ),
-          ),
+
+          // Archived Chats Banner
+          if (!_viewingArchived && archivedCount > 0 && _searchQuery.isEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
+              child: InkWell(
+                onTap: () => setState(() => _viewingArchived = true),
+                borderRadius: BorderRadius.circular(12),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? AppColors.darkSurface
+                        : AppColors.lightSurface,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: isDark
+                          ? AppColors.darkBorder
+                          : AppColors.lightBorder,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.archive_outlined,
+                        size: 20,
+                        color: AppColors.primary,
+                      ),
+                      const SizedBox(width: 12),
+                      const Expanded(
+                        child: Text(
+                          'Archived',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      Text(
+                        '$archivedCount',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.primary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
           const SizedBox(height: 6),
 
-          // Conversations List
+          // Conversations List (Lazy ListView.builder with Error / Empty / Loading states)
           Expanded(
-            child: isLoading && users.isEmpty && groups.isEmpty
+            child: isLoading
                 ? const ChatListSkeleton()
+                : blockingError != null
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.cloud_off_rounded,
+                            size: 52,
+                            color: AppColors.error,
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            blockingError,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: isDark
+                                  ? AppColors.darkTextPrimary
+                                  : AppColors.lightTextPrimary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          ElevatedButton.icon(
+                            onPressed: () {
+                              ref.read(usersApiProvider.notifier).fetchUsers();
+                              ref
+                                  .read(groupApiProvider.notifier)
+                                  .fetchAllGroups();
+                            },
+                            icon: const Icon(Icons.refresh_rounded),
+                            label: const Text('Retry'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
                 : RefreshIndicator(
                     onRefresh: () async {
                       await Future.wait([
@@ -270,44 +639,50 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
                         ref.read(groupApiProvider.notifier).fetchAllGroups(),
                       ]);
                     },
-                    child:
-                        (showDirect && filteredUsers.isNotEmpty) ||
-                            (showGroups && filteredGroups.isNotEmpty)
+                    child: visibleItems.isEmpty
                         ? ListView(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 8,
-                            ),
+                            physics: const AlwaysScrollableScrollPhysics(),
                             children: [
-                              // Group Conversations
-                              if (showGroups && filteredGroups.isNotEmpty) ...[
-                                if (_selectedFilterIndex == 0)
-                                  _buildSectionLabel('GROUPS', isDark),
-                                ...filteredGroups.map(
-                                  (g) => _buildGroupTile(g, isDark),
+                              SizedBox(
+                                height:
+                                    MediaQuery.of(context).size.height * 0.55,
+                                child: EmptyStateWidget(
+                                  icon: _viewingArchived
+                                      ? Icons.archive_outlined
+                                      : Icons.chat_bubble_outline_rounded,
+                                  title: _viewingArchived
+                                      ? 'No Archived Chats'
+                                      : (_searchQuery.isNotEmpty
+                                            ? 'No Matching Chats'
+                                            : 'No Conversations Yet'),
+                                  subtitle: _viewingArchived
+                                      ? 'Long-press any chat to archive it here.'
+                                      : (_searchQuery.isNotEmpty
+                                            ? 'Try searching with a different keyword.'
+                                            : 'Start a direct chat or create a team group.'),
+                                  buttonText:
+                                      (!_viewingArchived &&
+                                          _searchQuery.isEmpty)
+                                      ? 'New Chat'
+                                      : null,
+                                  onButtonPressed:
+                                      (!_viewingArchived &&
+                                          _searchQuery.isEmpty)
+                                      ? () =>
+                                            _showNewChatDialog(usersState.users)
+                                      : null,
                                 ),
-                                if (_selectedFilterIndex == 0)
-                                  const SizedBox(height: 16),
-                              ],
-
-                              // Direct Conversations
-                              if (showDirect && filteredUsers.isNotEmpty) ...[
-                                if (_selectedFilterIndex == 0)
-                                  _buildSectionLabel('DIRECT MESSAGES', isDark),
-                                ...filteredUsers.map(
-                                  (u) => _buildDirectChatTile(u, isDark),
-                                ),
-                              ],
-                              const SizedBox(height: 80), // Padding for FAB
+                              ),
                             ],
                           )
-                        : EmptyStateWidget(
-                            icon: Icons.chat_bubble_outline_rounded,
-                            title: 'No Conversations Yet',
-                            subtitle:
-                                'Start a one-to-one conversation with a contact or create a group to begin chatting.',
-                            buttonText: 'New Chat',
-                            onButtonPressed: () => _showNewChatDialog(users),
+                        : ListView.builder(
+                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 84),
+                            itemCount: visibleItems.length,
+                            itemBuilder: (context, index) =>
+                                _buildConversationTile(
+                                  visibleItems[index],
+                                  isDark,
+                                ),
                           ),
                   ),
           ),
@@ -321,8 +696,9 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
     return GestureDetector(
       onTap: () => setState(() => _selectedFilterIndex = index),
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
+        duration: const Duration(milliseconds: 180),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        alignment: Alignment.center,
         decoration: BoxDecoration(
           color: isSelected
               ? AppColors.primary
@@ -350,26 +726,9 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
     );
   }
 
-  Widget _buildSectionLabel(String title, bool isDark) {
-    return Padding(
-      padding: const EdgeInsets.only(left: 4, bottom: 8, top: 4),
-      child: Text(
-        title,
-        style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
-          letterSpacing: 1.1,
-          color: isDark
-              ? AppColors.darkTextSecondary
-              : AppColors.lightTextSecondary,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildGroupTile(GroupModel group, bool isDark) {
-    final lastMessage = group.lastMessage ?? 'No messages yet';
-    final lastDate = _formatTileTime(group.lastMessageTime);
+  Widget _buildConversationTile(_ConversationItem item, bool isDark) {
+    final timeStr = DateTimeUtils.formatChatListTime(item.lastActivity);
+    final isTyping = item.typingName != null && item.typingName!.isNotEmpty;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -379,86 +738,143 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
           side: BorderSide(
-            color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+            color: item.isPinned
+                ? AppColors.primary.withValues(alpha: 0.35)
+                : (isDark ? AppColors.darkBorder : AppColors.lightBorder),
           ),
         ),
         child: ListTile(
-          onTap: () => _openGroupChat(group),
+          onTap: () {
+            if (item.isGroup && item.group != null) {
+              _openGroupChat(item.group!);
+            } else if (item.user != null) {
+              _openUserChat(item.user!);
+            }
+          },
+          onLongPress: () => _showConversationOptions(item),
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 14,
-            vertical: 4,
+            vertical: 5,
           ),
-          leading: Container(
-            width: 48,
-            height: 48,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(14),
-              gradient: const LinearGradient(
-                colors: [Color(0xFF8B5CF6), Color(0xFF6366F1)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-            ),
-            child: const Center(
-              child: Icon(Icons.group_rounded, color: Colors.white, size: 24),
-            ),
-          ),
-          title: Text(
-            group.name,
-            style: TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.w700,
-              color: isDark
-                  ? AppColors.darkTextPrimary
-                  : AppColors.lightTextPrimary,
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          subtitle: Row(
+          leading: item.isGroup
+              ? Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF8B5CF6), Color(0xFF6366F1)],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                    ),
+                  ),
+                  child: const Center(
+                    child: Icon(
+                      Icons.group_rounded,
+                      color: Colors.white,
+                      size: 24,
+                    ),
+                  ),
+                )
+              : UserAvatarWidget(
+                  user: item.user!,
+                  radius: 24,
+                  showOnlineIndicator: true,
+                ),
+          title: Row(
             children: [
               Expanded(
                 child: Text(
-                  lastMessage,
+                  item.title,
                   style: TextStyle(
-                    fontSize: 13,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
                     color: isDark
-                        ? AppColors.darkTextSecondary
-                        : AppColors.lightTextSecondary,
+                        ? AppColors.darkTextPrimary
+                        : AppColors.lightTextPrimary,
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              if (item.isMuted) ...[
+                const SizedBox(width: 4),
+                const Icon(
+                  Icons.volume_off_rounded,
+                  size: 14,
+                  color: AppColors.grey,
+                ),
+              ],
+              if (item.isPinned) ...[
+                const SizedBox(width: 4),
+                const Icon(
+                  Icons.push_pin_rounded,
+                  size: 14,
+                  color: AppColors.primary,
+                ),
+              ],
             ],
+          ),
+          subtitle: Padding(
+            padding: const EdgeInsets.only(top: 3),
+            child: Text(
+              isTyping
+                  ? (item.isGroup
+                        ? '${item.typingName} is typing...'
+                        : 'typing...')
+                  : item.subtitle,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: (isTyping || item.unreadCount > 0)
+                    ? FontWeight.w600
+                    : FontWeight.normal,
+                fontStyle: isTyping ? FontStyle.italic : FontStyle.normal,
+                color: isTyping
+                    ? AppColors.online
+                    : (item.unreadCount > 0
+                          ? (isDark
+                                ? AppColors.darkTextPrimary
+                                : AppColors.lightTextPrimary)
+                          : (isDark
+                                ? AppColors.darkTextSecondary
+                                : AppColors.lightTextSecondary)),
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
           trailing: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              if (lastDate.isNotEmpty)
+              if (timeStr.isNotEmpty)
                 Text(
-                  lastDate,
+                  timeStr,
                   style: TextStyle(
                     fontSize: 11,
-                    color: isDark
-                        ? AppColors.darkTextSecondary
-                        : AppColors.lightTextSecondary,
+                    fontWeight: item.unreadCount > 0
+                        ? FontWeight.w700
+                        : FontWeight.normal,
+                    color: item.unreadCount > 0
+                        ? AppColors.primary
+                        : (isDark
+                              ? AppColors.darkTextSecondary
+                              : AppColors.lightTextSecondary),
                   ),
                 ),
-              if (group.unreadCount > 0) ...[
-                const SizedBox(height: 4),
+              if (item.unreadCount > 0) ...[
+                const SizedBox(height: 5),
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 7,
                     vertical: 2,
                   ),
                   decoration: BoxDecoration(
-                    color: AppColors.primary,
+                    color: item.isMuted ? AppColors.grey : AppColors.primary,
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
-                    '${group.unreadCount}',
+                    item.unreadCount > 99 ? '99+' : '${item.unreadCount}',
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 11,
@@ -469,68 +885,6 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
               ],
             ],
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDirectChatTile(ApiUserModel user, bool isDark) {
-    final lastDate = _formatTileTime(user.lastMessageDate);
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Material(
-        color: isDark ? AppColors.darkSurface : AppColors.lightSurface,
-        clipBehavior: Clip.antiAlias,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(
-            color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
-          ),
-        ),
-        child: ListTile(
-          onTap: () => _openUserChat(user),
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 14,
-            vertical: 4,
-          ),
-          leading: UserAvatarWidget(user: user, radius: 24),
-          title: Text(
-            user.name,
-            style: TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.w700,
-              color: isDark
-                  ? AppColors.darkTextPrimary
-                  : AppColors.lightTextPrimary,
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          subtitle: Text(
-            user.isOnline ? 'Online now' : (user.email ?? 'Offline'),
-            style: TextStyle(
-              fontSize: 13,
-              color: user.isOnline
-                  ? AppColors.online
-                  : (isDark
-                        ? AppColors.darkTextSecondary
-                        : AppColors.lightTextSecondary),
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          trailing: lastDate.isNotEmpty
-              ? Text(
-                  lastDate,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: isDark
-                        ? AppColors.darkTextSecondary
-                        : AppColors.lightTextSecondary,
-                  ),
-                )
-              : const Icon(Icons.arrow_forward_ios_rounded, size: 12),
         ),
       ),
     );

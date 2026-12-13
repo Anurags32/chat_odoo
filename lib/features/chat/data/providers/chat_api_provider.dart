@@ -1,183 +1,556 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/network/odoo_bus_service.dart';
 import '../../../../core/storage/storage_service.dart';
-import '../services/chat_api_service.dart';
 import '../../domain/models/channel_model.dart';
+import '../services/chat_api_service.dart';
+import '../services/odoo_discuss_service.dart';
 
 final chatApiServiceProvider = Provider<ChatApiService>((ref) {
   return ChatApiService();
 });
 
-// Chat state
+final odooDiscussServiceProvider = Provider<OdooDiscussService>((ref) {
+  return OdooDiscussService();
+});
+
 class ChatState {
   final bool isLoading;
+  final bool isLoadingMore;
+  final bool hasMoreHistory;
   final bool isSending;
   final bool isPartnerTyping;
+  final String? typingPartnerName;
   final ChannelModel? channel;
   final List<ChatMessageModel> messages;
+  final int? firstUnreadMessageId;
   final String? error;
 
   ChatState({
     this.isLoading = false,
+    this.isLoadingMore = false,
+    this.hasMoreHistory = true,
     this.isSending = false,
     this.isPartnerTyping = false,
+    this.typingPartnerName,
     this.channel,
     this.messages = const [],
+    this.firstUnreadMessageId,
     this.error,
   });
 
+  List<ChatMessageModel> get pinnedMessages =>
+      messages.where((m) => m.isPinned && !m.isDeleted).toList();
+
   ChatState copyWith({
     bool? isLoading,
+    bool? isLoadingMore,
+    bool? hasMoreHistory,
     bool? isSending,
     bool? isPartnerTyping,
+    String? typingPartnerName,
     ChannelModel? channel,
     List<ChatMessageModel>? messages,
+    int? firstUnreadMessageId,
+    bool clearFirstUnread = false,
     String? error,
   }) {
     return ChatState(
       isLoading: isLoading ?? this.isLoading,
+      isLoadingMore: isLoadingMore ?? this.isLoadingMore,
+      hasMoreHistory: hasMoreHistory ?? this.hasMoreHistory,
       isSending: isSending ?? this.isSending,
       isPartnerTyping: isPartnerTyping ?? this.isPartnerTyping,
+      typingPartnerName: typingPartnerName ?? this.typingPartnerName,
       channel: channel ?? this.channel,
       messages: messages ?? this.messages,
+      firstUnreadMessageId: clearFirstUnread
+          ? null
+          : (firstUnreadMessageId ?? this.firstUnreadMessageId),
       error: error,
     );
   }
 }
 
-// Chat provider
 class ChatNotifier extends StateNotifier<ChatState> {
   final ChatApiService _chatApiService;
+  final OdooDiscussService _discussService;
+  final StorageService _storage;
 
-  ChatNotifier(this._chatApiService) : super(ChatState());
+  StreamSubscription<OdooBusMessageEvent>? _msgSub;
+  StreamSubscription<OdooTypingEvent>? _typingSub;
+  StreamSubscription<OdooReactionEvent>? _reactionSub;
+  StreamSubscription<OdooReadReceiptEvent>? _receiptSub;
+  StreamSubscription<OdooMessageUpdateEvent>? _updateSub;
+  Timer? _incomingTypingTimer;
+  Timer? _outgoingTypingDebounce;
+  bool _isCurrentlyTypingOut = false;
+  int? _myPartnerId;
+  String? _myName;
 
-  Future<void> createChannel(int partnerId, {int? channelId}) async {
-    // 1. Try loading cached messages first for offline instant access
-    final cached = await StorageService.instance.getCachedMessages(partnerId);
+  ChatNotifier(
+    this._chatApiService, {
+    OdooDiscussService? discussService,
+    StorageService? storage,
+  }) : _discussService = discussService ?? OdooDiscussService(),
+       _storage = storage ?? StorageService.instance,
+       super(ChatState()) {
+    _hydrateIdentity();
+    _subscribeBus();
+  }
+
+  Future<void> _hydrateIdentity() async {
+    _myPartnerId = await _storage.getPartnerId();
+    _myName = await _storage.getUserName();
+  }
+
+  void _subscribeBus() {
+    final bus = OdooBusService.instance;
+
+    _msgSub?.cancel();
+    _msgSub = bus.incomingMessages.listen((event) {
+      if (!mounted) return;
+      final activeChannelId = state.channel?.id;
+      if (activeChannelId == null || event.channelId != activeChannelId) {
+        return; // Prevent cross-channel message leaks!
+      }
+      final isMe =
+          event.message.isMe ??
+          (_myPartnerId != null &&
+              _myPartnerId! > 0 &&
+              event.message.author.id == _myPartnerId);
+      addIncomingMessage(event.message.copyWith(isMe: isMe));
+      if (!isMe && event.message.id > 0) {
+        unawaited(
+          _discussService.markAsRead(
+            channelId: activeChannelId,
+            lastMessageId: event.message.id,
+          ),
+        );
+      }
+    });
+
+    _typingSub?.cancel();
+    _typingSub = bus.typingEvents.listen((event) {
+      if (!mounted) return;
+      final activeChannelId = state.channel?.id;
+      if (activeChannelId == null || event.channelId != activeChannelId) return;
+      if (_myPartnerId != null && event.partnerId == _myPartnerId) return;
+
+      _incomingTypingTimer?.cancel();
+      setTyping(event.isTyping, partnerName: event.partnerName);
+      if (event.isTyping) {
+        _incomingTypingTimer = Timer(const Duration(seconds: 5), () {
+          if (mounted) setTyping(false);
+        });
+      }
+    });
+
+    _reactionSub?.cancel();
+    _reactionSub = bus.reactionEvents.listen((event) {
+      if (!mounted) return;
+      _applyBusReaction(event);
+    });
+
+    _receiptSub?.cancel();
+    _receiptSub = bus.readReceiptEvents.listen((event) {
+      if (!mounted) return;
+      final activeChannelId = state.channel?.id;
+      if (activeChannelId == null || event.channelId != activeChannelId) return;
+      if (_myPartnerId != null && event.partnerId == _myPartnerId) return;
+      applyReadReceipt(
+        seenMessageId: event.seenMessageId,
+        fetchedMessageId: event.fetchedMessageId,
+      );
+    });
+
+    _updateSub?.cancel();
+    _updateSub = bus.messageUpdateEvents.listen((event) {
+      if (!mounted) return;
+      _applyBusMessageUpdate(event);
+    });
+  }
+
+  Future<void> createChannel(
+    int partnerId, {
+    int? channelId,
+    int knownUnreadCount = 0,
+  }) async {
+    await _hydrateIdentity();
+
+    // 1. Load cached messages immediately for instant offline-first rendering
+    final cached = await _storage.getCachedMessages(partnerId);
     if (cached != null && cached.isNotEmpty) {
       final cachedMsgs = cached
-          .map((m) => ChatMessageModel.fromJson(m as Map<String, dynamic>))
+          .whereType<Map>()
+          .map((m) => ChatMessageModel.fromJson(m.cast<String, dynamic>()))
           .toList();
-      state = state.copyWith(messages: cachedMsgs);
+      if (mounted) {
+        state = state.copyWith(messages: _sortMessages(cachedMsgs));
+      }
     }
 
-    state = state.copyWith(isLoading: state.messages.isEmpty, error: null);
+    if (mounted) {
+      state = state.copyWith(
+        isLoading: state.messages.isEmpty,
+        hasMoreHistory: true,
+        error: null,
+      );
+    }
 
     final response = await _chatApiService.createChannel(
       partnerId: partnerId,
       channelId: channelId,
     );
 
+    if (!mounted) return;
+
     if (response.success && response.data != null) {
       final channel = response.data!.channel;
+      final normalized = _normalizeAndSortMessages(
+        channel.messages,
+        partnerId: partnerId,
+        seenId: channel.otherPartnerSeenMessageId,
+        fetchedId: channel.otherPartnerFetchedMessageId,
+      );
+
+      // Compute first unread message ID for unread separator banner
+      int? firstUnreadId;
+      final unreadToShow = channel.unreadCount > 0
+          ? channel.unreadCount
+          : knownUnreadCount;
+      if (unreadToShow > 0 && normalized.isNotEmpty) {
+        final incoming = normalized.where((m) => m.isMe == false).toList();
+        if (incoming.isNotEmpty) {
+          final idx = (incoming.length - unreadToShow).clamp(
+            0,
+            incoming.length - 1,
+          );
+          firstUnreadId = incoming[idx].id;
+        }
+      }
+
       state = state.copyWith(
         isLoading: false,
         channel: channel,
-        messages: channel.messages,
+        messages: normalized,
+        firstUnreadMessageId: firstUnreadId,
+        clearFirstUnread: firstUnreadId == null,
+        hasMoreHistory: normalized.length >= 20,
         error: null,
       );
 
-      // Cache channel messages
-      await StorageService.instance.cacheMessages(
+      // Subscribe bus to this Discuss channel
+      OdooBusService.instance.subscribeDiscussChannel(channel.id);
+
+      // Mark latest message as read in Odoo
+      if (normalized.isNotEmpty) {
+        final latestId = normalized.last.id;
+        if (latestId > 0) {
+          unawaited(
+            _discussService.markAsRead(
+              channelId: channel.id,
+              lastMessageId: latestId,
+            ),
+          );
+        }
+      }
+
+      await _storage.cacheMessages(
         partnerId,
-        channel.messages.map((m) => m.toJson()).toList(),
+        normalized.map((m) => m.toJson()).toList(),
       );
     } else {
       state = state.copyWith(
         isLoading: false,
         error: state.messages.isNotEmpty
-            ? null // If cached messages exist, don't show blocking error
+            ? null
             : (response.message ?? 'Failed to connect to chat'),
       );
     }
   }
 
-  void addIncomingMessage(ChatMessageModel msg) {
-    // Prevent duplicate messages
-    if (state.messages.any((m) => m.id == msg.id)) return;
+  /// Paginate older history messages using Odoo 18 `/discuss/channel/messages`.
+  Future<void> loadOlderMessages() async {
+    if (state.isLoadingMore ||
+        !state.hasMoreHistory ||
+        state.channel == null ||
+        state.messages.isEmpty) {
+      return;
+    }
 
-    final updated = [...state.messages, msg];
-    state = state.copyWith(messages: updated);
+    final positiveIds = state.messages
+        .where((m) => m.id > 0)
+        .map((m) => m.id)
+        .toList();
+    if (positiveIds.isEmpty) return;
+    positiveIds.sort();
+    final oldestId = positiveIds.first;
+
+    state = state.copyWith(isLoadingMore: true);
+
+    final res = await _discussService.fetchOlderMessages(
+      channelId: state.channel!.id,
+      beforeMessageId: oldestId,
+      limit: 30,
+    );
+
+    if (!mounted) return;
+
+    if (res.success && res.data != null) {
+      final fetched = res.data!;
+      if (fetched.isEmpty) {
+        state = state.copyWith(isLoadingMore: false, hasMoreHistory: false);
+        return;
+      }
+      final existingIds = state.messages.map((m) => m.id).toSet();
+      final uniqueOlder = fetched
+          .where((m) => !existingIds.contains(m.id))
+          .map(
+            (m) => m.copyWith(
+              isMe:
+                  m.isMe ??
+                  (_myPartnerId != null && _myPartnerId! > 0
+                      ? m.author.id == _myPartnerId
+                      : m.author.id != state.channel!.partnerId),
+            ),
+          )
+          .toList();
+
+      final merged = _sortMessages([...uniqueOlder, ...state.messages]);
+      state = state.copyWith(
+        isLoadingMore: false,
+        hasMoreHistory: fetched.length >= 30,
+        messages: merged,
+      );
+    } else {
+      state = state.copyWith(isLoadingMore: false, hasMoreHistory: false);
+    }
+  }
+
+  /// Append an incoming real-time message while avoiding duplicates and reconciling optimistic echoes.
+  void addIncomingMessage(ChatMessageModel msg) {
+    // 1. Exact ID match -> update in place (never duplicate)
+    final existingIdx = state.messages.indexWhere((m) => m.id == msg.id);
+    if (existingIdx != -1) {
+      final updated = List<ChatMessageModel>.from(state.messages);
+      updated[existingIdx] = updated[existingIdx].copyWith(
+        body: msg.body.isNotEmpty ? msg.body : updated[existingIdx].body,
+        attachments: msg.attachments.isNotEmpty
+            ? msg.attachments
+            : updated[existingIdx].attachments,
+        deliveryStatus: updated[existingIdx].deliveryStatus == 'sending'
+            ? 'sent'
+            : updated[existingIdx].deliveryStatus,
+      );
+      state = state.copyWith(messages: updated);
+      return;
+    }
+
+    // 2. Reconcile matching optimistic local echo (id < 0, same body, sent within 15s)
+    final optimisticIdx = state.messages.indexWhere(
+      (m) =>
+          m.id < 0 &&
+          m.isMe == true &&
+          m.cleanBody == msg.cleanBody &&
+          m.attachments.length == msg.attachments.length,
+    );
+
+    List<ChatMessageModel> updated;
+    if (optimisticIdx != -1) {
+      final opt = state.messages[optimisticIdx];
+      updated = List<ChatMessageModel>.from(state.messages);
+      updated[optimisticIdx] = msg.copyWith(
+        isMe: true,
+        deliveryStatus: 'sent',
+        replyToText: msg.replyToText ?? opt.replyToText,
+        replyToAuthor: msg.replyToAuthor ?? opt.replyToAuthor,
+        replyToId: msg.replyToId ?? opt.replyToId,
+        attachments: msg.attachments.isNotEmpty
+            ? msg.attachments
+            : opt.attachments,
+        clearUploadProgress: true,
+      );
+    } else {
+      updated = [...state.messages, msg];
+    }
+
+    updated = _sortMessages(updated);
+    state = state.copyWith(messages: updated, isPartnerTyping: false);
 
     if (state.channel != null) {
-      StorageService.instance.cacheMessages(
-        state.channel!.partnerId,
-        updated.map((m) => m.toJson()).toList(),
+      unawaited(
+        _storage.cacheMessages(
+          state.channel!.partnerId,
+          updated.map((m) => m.toJson()).toList(),
+        ),
       );
     }
   }
 
-  void setTyping(bool typing) {
-    state = state.copyWith(isPartnerTyping: typing);
+  void setTyping(bool typing, {String? partnerName}) {
+    state = state.copyWith(
+      isPartnerTyping: typing,
+      typingPartnerName: typing ? partnerName : null,
+    );
   }
 
+  /// Debounced outgoing typing notification to Odoo 18 Discuss.
+  void onUserTypingChanged(bool hasText) {
+    final chId = state.channel?.id;
+    if (chId == null || chId <= 0) return;
+
+    if (hasText && !_isCurrentlyTypingOut) {
+      _isCurrentlyTypingOut = true;
+      unawaited(_discussService.notifyTyping(channelId: chId, isTyping: true));
+    }
+
+    _outgoingTypingDebounce?.cancel();
+    if (hasText) {
+      _outgoingTypingDebounce = Timer(const Duration(seconds: 4), () {
+        if (_isCurrentlyTypingOut && state.channel != null) {
+          _isCurrentlyTypingOut = false;
+          unawaited(
+            _discussService.notifyTyping(
+              channelId: state.channel!.id,
+              isTyping: false,
+            ),
+          );
+        }
+      });
+    } else if (_isCurrentlyTypingOut) {
+      _isCurrentlyTypingOut = false;
+      unawaited(_discussService.notifyTyping(channelId: chId, isTyping: false));
+    }
+  }
+
+  /// Optimistically send a message (text and/or attachments) with upload progress
+  /// and clean deduplication against WebSocket echo.
   Future<bool> sendMessage(
     String body, {
     List<MessageAttachment>? attachments,
     String? replyToText,
     String? replyToAuthor,
     int? replyToId,
+    bool isForwarded = false,
   }) async {
     if (state.channel == null) {
       state = state.copyWith(error: 'No active channel');
       return false;
     }
 
-    state = state.copyWith(isSending: true, error: null);
+    // Stop outgoing typing indicator immediately
+    onUserTypingChanged(false);
+
+    final tempId = -DateTime.now().microsecondsSinceEpoch;
+    final optimisticMsg = ChatMessageModel(
+      id: tempId,
+      body: body,
+      date: DateTime.now().toUtc().toIso8601String(),
+      channelId: state.channel!.id,
+      author: MessageAuthor(id: _myPartnerId ?? 0, name: _myName ?? 'You'),
+      isMe: true,
+      attachments: attachments ?? const [],
+      replyToText: replyToText,
+      replyToAuthor: replyToAuthor,
+      replyToId: replyToId,
+      isForwarded: isForwarded,
+      deliveryStatus: 'sending',
+      uploadProgress: (attachments != null && attachments.isNotEmpty)
+          ? 0.05
+          : null,
+    );
+
+    state = state.copyWith(
+      isSending: true,
+      clearFirstUnread: true,
+      messages: [...state.messages, optimisticMsg],
+      error: null,
+    );
 
     final response = await _chatApiService.sendMessage(
       channelId: state.channel!.id,
       body: body,
       attachments: attachments,
+      parentId: replyToId,
+      onSendProgress: (sent, total) {
+        if (!mounted || total <= 0) return;
+        final ratio = (sent / total).clamp(0.05, 0.99);
+        _updateMessageById(tempId, (m) => m.copyWith(uploadProgress: ratio));
+      },
     );
 
+    if (!mounted) return response.success;
+
     if (response.success && response.data != null) {
-      List<ChatMessageModel> updatedMessages = [...state.messages];
-      if (response.data!.message != null) {
-        var msg = response.data!.message!;
-        if (msg.attachments.isEmpty && attachments != null && attachments.isNotEmpty) {
-          msg = msg.copyWith(attachments: attachments);
-        }
-        if (replyToText != null) {
-          msg = msg.copyWith(
-            replyToText: replyToText,
-            replyToAuthor: replyToAuthor,
-            replyToId: replyToId,
-          );
-        }
-        updatedMessages.add(msg);
-      } else {
-        // Optimistic message append if API didn't return full model
-        updatedMessages.add(
-          ChatMessageModel(
-            id: response.data!.messageId > 0
-                ? response.data!.messageId
-                : DateTime.now().millisecondsSinceEpoch,
-            body: body,
-            date: DateTime.now().toIso8601String(),
-            channelId: state.channel!.id,
-            author: MessageAuthor(id: 0, name: 'You'),
-            isMe: true,
-            attachments: attachments ?? const [],
-            replyToText: replyToText,
-            replyToAuthor: replyToAuthor,
-            replyToId: replyToId,
-            deliveryStatus: 'read',
-          ),
+      final serverMsg = response.data!.message;
+      final serverId = serverMsg?.id ?? response.data!.messageId;
+
+      final currentList = List<ChatMessageModel>.from(state.messages);
+      final tempIdx = currentList.indexWhere((m) => m.id == tempId);
+
+      // Check if WebSocket ALREADY delivered this exact serverId before HTTP returned!
+      final alreadyFromWsIdx = serverId > 0
+          ? currentList.indexWhere((m) => m.id == serverId)
+          : -1;
+
+      if (alreadyFromWsIdx != -1 && tempIdx != -1) {
+        // Merge reply/forwarded metadata into WS message and remove temp duplicate
+        currentList[alreadyFromWsIdx] = currentList[alreadyFromWsIdx].copyWith(
+          isMe: true,
+          deliveryStatus: 'sent',
+          replyToText: currentList[alreadyFromWsIdx].replyToText ?? replyToText,
+          replyToAuthor:
+              currentList[alreadyFromWsIdx].replyToAuthor ?? replyToAuthor,
+          replyToId: currentList[alreadyFromWsIdx].replyToId ?? replyToId,
+          isForwarded: isForwarded,
+          attachments: currentList[alreadyFromWsIdx].attachments.isNotEmpty
+              ? currentList[alreadyFromWsIdx].attachments
+              : (attachments ?? const []),
+          clearUploadProgress: true,
         );
+        currentList.removeAt(tempIdx);
+      } else {
+        final finalized = serverMsg != null
+            ? serverMsg.copyWith(
+                isMe: true,
+                deliveryStatus: 'sent',
+                attachments: serverMsg.attachments.isNotEmpty
+                    ? serverMsg.attachments
+                    : (attachments ?? const []),
+                replyToText: serverMsg.replyToText ?? replyToText,
+                replyToAuthor: serverMsg.replyToAuthor ?? replyToAuthor,
+                replyToId: serverMsg.replyToId ?? replyToId,
+                isForwarded: isForwarded,
+                clearUploadProgress: true,
+              )
+            : optimisticMsg.copyWith(
+                id: serverId > 0 ? serverId : DateTime.now().millisecondsSinceEpoch,
+                deliveryStatus: 'sent',
+                clearUploadProgress: true,
+              );
+
+        if (tempIdx != -1) {
+          currentList[tempIdx] = finalized;
+        } else if (!currentList.any((m) => m.id == finalized.id)) {
+          currentList.add(finalized);
+        }
       }
 
-      state = state.copyWith(
-        isSending: false,
-        messages: updatedMessages,
-        error: null,
-      );
+      final sorted = _sortMessages(currentList);
+      state = state.copyWith(isSending: false, messages: sorted, error: null);
 
-      await StorageService.instance.cacheMessages(
+      await _storage.cacheMessages(
         state.channel!.partnerId,
-        updatedMessages.map((m) => m.toJson()).toList(),
+        sorted.map((m) => m.toJson()).toList(),
       );
       return true;
     } else {
+      // Mark optimistic message as failed so user can retry or delete without data loss
+      _updateMessageById(
+        tempId,
+        (m) => m.copyWith(deliveryStatus: 'failed', clearUploadProgress: true),
+      );
       state = state.copyWith(
         isSending: false,
         error: response.message ?? 'Failed to send message',
@@ -186,33 +559,418 @@ class ChatNotifier extends StateNotifier<ChatState> {
     }
   }
 
-  void addReaction(int messageId, String emoji) {
-    final updated = state.messages.map((m) {
-      if (m.id == messageId) {
-        final reactions = Map<String, int>.from(m.reactions);
-        reactions[emoji] = (reactions[emoji] ?? 0) + 1;
-        return m.copyWith(reactions: reactions);
+  /// Retry sending a failed optimistic message.
+  Future<bool> retryFailedMessage(int failedTempId) async {
+    final idx = state.messages.indexWhere((m) => m.id == failedTempId);
+    if (idx == -1) return false;
+    final failed = state.messages[idx];
+    // Remove old failed copy and re-send
+    final pruned = List<ChatMessageModel>.from(state.messages)..removeAt(idx);
+    state = state.copyWith(messages: pruned);
+    return sendMessage(
+      failed.body,
+      attachments: failed.attachments.isNotEmpty ? failed.attachments : null,
+      replyToText: failed.replyToText,
+      replyToAuthor: failed.replyToAuthor,
+      replyToId: failed.replyToId,
+      isForwarded: failed.isForwarded,
+    );
+  }
+
+  /// Toggle an emoji reaction on a message and synchronize with Odoo 18 (`/mail/message/reaction`).
+  ///
+  /// When the user has already reacted with [emoji], tapping it again removes their reaction.
+  /// When [syncWithBackend] is true (default for live UI), the update is synced to Odoo and
+  /// rolled back cleanly if Odoo rejects the request.
+  Future<bool> toggleReaction(
+    int messageId,
+    String emoji, {
+    bool syncWithBackend = true,
+  }) async {
+    final idx = state.messages.indexWhere((m) => m.id == messageId);
+    if (idx == -1) return false;
+
+    final original = state.messages[idx];
+    final myId = _myPartnerId ?? -1;
+    final myName = _myName ?? 'You';
+
+    final details = Map<String, MessageReactionDetail>.from(
+      original.reactionDetails,
+    );
+    // Hydrate details from legacy reactions map if needed
+    original.reactions.forEach((k, v) {
+      details.putIfAbsent(k, () => MessageReactionDetail(emoji: k, count: v));
+    });
+
+    final existing = details[emoji];
+    final alreadyReacted = existing != null && existing.partnerIds.contains(myId);
+    final isAdding = !alreadyReacted;
+
+    if (isAdding) {
+      final pIds = [...(existing?.partnerIds ?? const <int>[]), myId];
+      final pNames = [...(existing?.partnerNames ?? const <String>[]), myName];
+      details[emoji] = MessageReactionDetail(
+        emoji: emoji,
+        count: (existing?.count ?? 0) + 1,
+        partnerIds: pIds,
+        partnerNames: pNames,
+      );
+    } else {
+      final newCount = (existing.count - 1).clamp(0, 9999);
+      if (newCount <= 0) {
+        details.remove(emoji);
+      } else {
+        final pIds = List<int>.from(existing.partnerIds)..remove(myId);
+        final pNames = List<String>.from(existing.partnerNames)..remove(myName);
+        details[emoji] = existing.copyWith(
+          count: newCount,
+          partnerIds: pIds,
+          partnerNames: pNames,
+        );
       }
-      return m;
-    }).toList();
-    state = state.copyWith(messages: updated);
+    }
+
+    _updateMessageById(
+      messageId,
+      (m) => m.copyWith(reactionDetails: details),
+    );
+
+    if (syncWithBackend && messageId > 0 && state.channel != null) {
+      final res = await _discussService.toggleReaction(
+        messageId: messageId,
+        emoji: emoji,
+        add: isAdding,
+      );
+      if (!res.success && mounted) {
+        // Rollback on failure and surface honest error
+        _updateMessageById(messageId, (_) => original);
+        state = state.copyWith(
+          error: res.message ?? 'Could not sync reaction with Odoo',
+        );
+        return false;
+      }
+    }
+
     if (state.channel != null) {
-      StorageService.instance.cacheMessages(
-        state.channel!.partnerId,
-        updated.map((m) => m.toJson()).toList(),
+      unawaited(
+        _storage.cacheMessages(
+          state.channel!.partnerId,
+          state.messages.map((m) => m.toJson()).toList(),
+        ),
+      );
+    }
+    return true;
+  }
+
+  /// Backward-compatible wrapper retained for existing unit tests.
+  void addReaction(int messageId, String emoji) {
+    final idx = state.messages.indexWhere((m) => m.id == messageId);
+    if (idx == -1) return;
+    final m = state.messages[idx];
+    final reactions = Map<String, int>.from(m.effectiveReactions);
+    reactions[emoji] = (reactions[emoji] ?? 0) + 1;
+    final details = Map<String, MessageReactionDetail>.from(m.reactionDetails);
+    details[emoji] = MessageReactionDetail(
+      emoji: emoji,
+      count: reactions[emoji]!,
+      partnerIds: details[emoji]?.partnerIds ?? const [],
+      partnerNames: details[emoji]?.partnerNames ?? const [],
+    );
+    _updateMessageById(
+      messageId,
+      (msg) => msg.copyWith(reactions: reactions, reactionDetails: details),
+    );
+    if (state.channel != null) {
+      unawaited(
+        _storage.cacheMessages(
+          state.channel!.partnerId,
+          state.messages.map((msg) => msg.toJson()).toList(),
+        ),
       );
     }
   }
 
-  void deleteMessage(int messageId) {
-    final updated = state.messages.where((m) => m.id != messageId).toList();
-    state = state.copyWith(messages: updated);
+  /// Edit a message via Odoo 18 `/mail/message/update_content` (respects Odoo author permissions).
+  Future<bool> editMessage(int messageId, String newBody) async {
+    final trimmed = newBody.trim();
+    if (trimmed.isEmpty || messageId <= 0) return false;
+    final idx = state.messages.indexWhere((m) => m.id == messageId);
+    if (idx == -1) return false;
+    final original = state.messages[idx];
+
+    _updateMessageById(
+      messageId,
+      (m) => m.copyWith(body: trimmed, isEdited: true),
+    );
+
+    final res = await _discussService.updateMessageContent(
+      messageId: messageId,
+      newBody: trimmed,
+    );
+    if (!res.success && mounted) {
+      _updateMessageById(messageId, (_) => original);
+      state = state.copyWith(
+        error: res.message ?? 'Cannot edit this message',
+      );
+      return false;
+    }
+
     if (state.channel != null) {
-      StorageService.instance.cacheMessages(
-        state.channel!.partnerId,
-        updated.map((m) => m.toJson()).toList(),
+      unawaited(
+        _storage.cacheMessages(
+          state.channel!.partnerId,
+          state.messages.map((m) => m.toJson()).toList(),
+        ),
       );
     }
+    return true;
+  }
+
+  /// Delete a message via Odoo 18 `/mail/message/update_content` (respects permissions).
+  /// For local failed optimistic messages (`id < 0`), removes locally without API call.
+  Future<bool> deleteMessage(
+    int messageId, {
+    bool syncWithBackend = true,
+  }) async {
+    final idx = state.messages.indexWhere((m) => m.id == messageId);
+    if (idx == -1) return false;
+
+    final originalList = state.messages;
+
+    if (messageId < 0 || !syncWithBackend || state.channel == null) {
+      final updated = state.messages.where((m) => m.id != messageId).toList();
+      state = state.copyWith(messages: updated);
+      if (state.channel != null) {
+        unawaited(
+          _storage.cacheMessages(
+            state.channel!.partnerId,
+            updated.map((m) => m.toJson()).toList(),
+          ),
+        );
+      }
+      return true;
+    }
+
+    // Optimistically mark deleted
+    _updateMessageById(
+      messageId,
+      (m) => m.copyWith(body: '', attachments: const [], isDeleted: true),
+    );
+
+    final res = await _discussService.updateMessageContent(
+      messageId: messageId,
+      newBody: '',
+    );
+
+    if (!res.success && mounted) {
+      state = state.copyWith(
+        messages: originalList,
+        error: res.message ?? 'You do not have permission to delete this message',
+      );
+      return false;
+    }
+
+    if (state.channel != null) {
+      unawaited(
+        _storage.cacheMessages(
+          state.channel!.partnerId,
+          state.messages.map((m) => m.toJson()).toList(),
+        ),
+      );
+    }
+    return true;
+  }
+
+  /// Pin or unpin a message in the active Discuss channel.
+  Future<bool> togglePinMessage(int messageId) async {
+    if (state.channel == null || messageId <= 0) return false;
+    final idx = state.messages.indexWhere((m) => m.id == messageId);
+    if (idx == -1) return false;
+    final original = state.messages[idx];
+    final nextPinned = !original.isPinned;
+
+    _updateMessageById(messageId, (m) => m.copyWith(isPinned: nextPinned));
+
+    final res = await _discussService.setMessagePin(
+      channelId: state.channel!.id,
+      messageId: messageId,
+      pinned: nextPinned,
+    );
+    if (!res.success && mounted) {
+      _updateMessageById(messageId, (_) => original);
+      state = state.copyWith(
+        error: res.message ?? 'Unable to update pinned message',
+      );
+      return false;
+    }
+    return true;
+  }
+
+  /// Star or unstar a message (`mail.message.toggle_message_starred`).
+  Future<bool> toggleStarMessage(int messageId) async {
+    if (messageId <= 0) return false;
+    final idx = state.messages.indexWhere((m) => m.id == messageId);
+    if (idx == -1) return false;
+    final original = state.messages[idx];
+    final nextStarred = !original.isStarred;
+
+    _updateMessageById(messageId, (m) => m.copyWith(isStarred: nextStarred));
+
+    final res = await _discussService.toggleMessageStar(messageId: messageId);
+    if (!res.success && mounted) {
+      _updateMessageById(messageId, (_) => original);
+      state = state.copyWith(
+        error: res.message ?? 'Unable to star message',
+      );
+      return false;
+    }
+    return true;
+  }
+
+  /// Update delivery status ticks (`sent` -> `delivered` -> `read`) on receipt bus event.
+  void applyReadReceipt({int? seenMessageId, int? fetchedMessageId}) {
+    if (seenMessageId == null && fetchedMessageId == null) return;
+    bool changed = false;
+    final updated = state.messages.map((m) {
+      if (m.isMe != true || m.id <= 0) return m;
+      if (seenMessageId != null &&
+          m.id <= seenMessageId &&
+          m.deliveryStatus != 'read') {
+        changed = true;
+        return m.copyWith(deliveryStatus: 'read');
+      }
+      if (fetchedMessageId != null &&
+          m.id <= fetchedMessageId &&
+          m.deliveryStatus == 'sent') {
+        changed = true;
+        return m.copyWith(deliveryStatus: 'delivered');
+      }
+      return m;
+    }).toList();
+
+    if (changed) {
+      state = state.copyWith(messages: updated);
+    }
+  }
+
+  void _applyBusReaction(OdooReactionEvent event) {
+    final idx = state.messages.indexWhere((m) => m.id == event.messageId);
+    if (idx == -1) return;
+    final m = state.messages[idx];
+    final details = Map<String, MessageReactionDetail>.from(m.reactionDetails);
+
+    if (event.isRemove || (event.count != null && event.count! <= 0)) {
+      if (event.count != null && event.count! <= 0) {
+        details.remove(event.emoji);
+      } else if (details.containsKey(event.emoji)) {
+        final cur = details[event.emoji]!;
+        final nextCount = (cur.count - 1).clamp(0, 9999);
+        if (nextCount <= 0) {
+          details.remove(event.emoji);
+        } else {
+          final pIds = List<int>.from(cur.partnerIds);
+          if (event.partnerId != null) pIds.remove(event.partnerId);
+          details[event.emoji] = cur.copyWith(
+            count: nextCount,
+            partnerIds: pIds,
+          );
+        }
+      }
+    } else {
+      final cur = details[event.emoji];
+      final pIds = List<int>.from(cur?.partnerIds ?? const []);
+      final pNames = List<String>.from(cur?.partnerNames ?? const []);
+      if (event.partnerId != null && !pIds.contains(event.partnerId)) {
+        pIds.add(event.partnerId!);
+        if (event.partnerName != null) pNames.add(event.partnerName!);
+      }
+      details[event.emoji] = MessageReactionDetail(
+        emoji: event.emoji,
+        count: event.count ?? ((cur?.count ?? 0) + 1),
+        partnerIds: pIds,
+        partnerNames: pNames,
+      );
+    }
+
+    _updateMessageById(
+      event.messageId,
+      (msg) => msg.copyWith(reactionDetails: details),
+    );
+  }
+
+  void _applyBusMessageUpdate(OdooMessageUpdateEvent event) {
+    final idx = state.messages.indexWhere((m) => m.id == event.messageId);
+    if (idx == -1) return;
+    _updateMessageById(event.messageId, (m) {
+      return m.copyWith(
+        body: event.newBody ?? m.body,
+        isDeleted: event.isDeleted ?? m.isDeleted,
+        isPinned: event.isPinned ?? m.isPinned,
+        isStarred: event.isStarred ?? m.isStarred,
+        isEdited: (event.newBody != null && event.newBody!.isNotEmpty)
+            ? true
+            : m.isEdited,
+      );
+    });
+  }
+
+  void _updateMessageById(
+    int id,
+    ChatMessageModel Function(ChatMessageModel) transform,
+  ) {
+    final idx = state.messages.indexWhere((m) => m.id == id);
+    if (idx == -1) return;
+    final updated = List<ChatMessageModel>.from(state.messages);
+    updated[idx] = transform(updated[idx]);
+    state = state.copyWith(messages: updated);
+  }
+
+  List<ChatMessageModel> _normalizeAndSortMessages(
+    List<ChatMessageModel> raw, {
+    required int partnerId,
+    int? seenId,
+    int? fetchedId,
+  }) {
+    final seenIds = <int>{};
+    final result = <ChatMessageModel>[];
+    for (final m in raw) {
+      if (!seenIds.add(m.id)) continue;
+      final isMe =
+          m.isMe ??
+          (_myPartnerId != null && _myPartnerId! > 0
+              ? m.author.id == _myPartnerId
+              : m.author.id != partnerId);
+      var status = m.deliveryStatus;
+      if (isMe && m.id > 0) {
+        if (seenId != null && m.id <= seenId) {
+          status = 'read';
+        } else if (fetchedId != null && m.id <= fetchedId) {
+          status = 'delivered';
+        } else if (status == 'read' && seenId != null && m.id > seenId) {
+          status = 'sent';
+        }
+      }
+      result.add(m.copyWith(isMe: isMe, deliveryStatus: status));
+    }
+    return _sortMessages(result);
+  }
+
+  List<ChatMessageModel> _sortMessages(List<ChatMessageModel> list) {
+    final copy = List<ChatMessageModel>.from(list);
+    copy.sort((a, b) {
+      final da = a.parsedDate;
+      final db = b.parsedDate;
+      if (da != null && db != null) {
+        final cmp = da.compareTo(db);
+        if (cmp != 0) return cmp;
+      }
+      // Positive IDs sorted ascending; negative optimistic IDs go to the end
+      if (a.id > 0 && b.id > 0) return a.id.compareTo(b.id);
+      if (a.id < 0 && b.id > 0) return 1;
+      if (a.id > 0 && b.id < 0) return -1;
+      return b.id.compareTo(a.id);
+    });
+    return copy;
   }
 
   void clearError() {
@@ -220,11 +978,35 @@ class ChatNotifier extends StateNotifier<ChatState> {
   }
 
   void clearChat() {
+    _incomingTypingTimer?.cancel();
+    _outgoingTypingDebounce?.cancel();
+    if (_isCurrentlyTypingOut && state.channel != null) {
+      _isCurrentlyTypingOut = false;
+      unawaited(
+        _discussService.notifyTyping(
+          channelId: state.channel!.id,
+          isTyping: false,
+        ),
+      );
+    }
     state = ChatState();
+  }
+
+  @override
+  void dispose() {
+    _msgSub?.cancel();
+    _typingSub?.cancel();
+    _reactionSub?.cancel();
+    _receiptSub?.cancel();
+    _updateSub?.cancel();
+    _incomingTypingTimer?.cancel();
+    _outgoingTypingDebounce?.cancel();
+    super.dispose();
   }
 }
 
 final chatApiProvider = StateNotifierProvider<ChatNotifier, ChatState>((ref) {
   final chatApiService = ref.watch(chatApiServiceProvider);
-  return ChatNotifier(chatApiService);
+  final discussService = ref.watch(odooDiscussServiceProvider);
+  return ChatNotifier(chatApiService, discussService: discussService);
 });

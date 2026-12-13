@@ -59,13 +59,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     final savedServer = await StorageService.instance.getServerUrl();
     final savedDb = await StorageService.instance.getDatabase();
     final savedLogin = await StorageService.instance.getSavedLogin();
-    final savedPassword = await StorageService.instance.getSavedPassword();
 
+    if (!mounted) return;
     setState(() {
       _serverUrlController.text = savedServer ?? ApiConstants.serverUrl;
       _databaseController.text = savedDb ?? ApiConstants.database;
-      if (savedLogin != null) _loginController.text = savedLogin;
-      if (savedPassword != null) _passwordController.text = savedPassword;
+      if (savedLogin != null && savedLogin.isNotEmpty) {
+        _loginController.text = savedLogin;
+      }
     });
   }
 
@@ -127,22 +128,25 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
       backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
       body: SafeArea(
         child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-            child: FadeTransition(
-              opacity: _fadeAnimation,
-              child: SlideTransition(
-                position: _slideAnimation,
-                child: Form(
-                  key: _formKey,
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _buildHeader(isDark),
-                      const SizedBox(height: 36),
-                      _buildFormCard(authState, isDark),
-                    ],
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+              child: FadeTransition(
+                opacity: _fadeAnimation,
+                child: SlideTransition(
+                  position: _slideAnimation,
+                  child: Form(
+                    key: _formKey,
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _buildHeader(isDark),
+                        const SizedBox(height: 32),
+                        _buildFormCard(authState, isDark),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -323,14 +327,16 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                     color: AppColors.primary,
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    _showAdvancedSettings
-                        ? 'Hide Server Settings'
-                        : 'Odoo Server & Database Settings',
-                    style: const TextStyle(
-                      color: AppColors.primary,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
+                  Expanded(
+                    child: Text(
+                      _showAdvancedSettings
+                          ? 'Hide Server Settings'
+                          : 'Odoo Server & Database Settings',
+                      style: const TextStyle(
+                        color: AppColors.primary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ],

@@ -9,12 +9,13 @@ typedef OnMessageCallback = void Function(List<dynamic> messages);
 typedef OnStatusCallback = void Function(WsStatus status);
 typedef OnErrorCallback = void Function(String error);
 
-/// Facade for WebSocketService backed by the unified OdooBusService
+/// Facade for WebSocketService backed by broadcast streams of OdooBusService
+/// (safe for multiple simultaneous subscribers without callback clobbering).
 class WebSocketService {
   final OdooBusService _bus = OdooBusService.instance;
 
   StreamSubscription? _statusSub;
-  StreamSubscription? _eventsSub;
+  StreamSubscription? _rawSub;
 
   OnMessageCallback? onMessage;
   OnStatusCallback? onStatusChange;
@@ -36,13 +37,13 @@ class WebSocketService {
   }
 
   WebSocketService() {
-    _statusSub = _bus.statusStream.listen((busStatus) {
+    _statusSub = _bus.statusStream.listen((_) {
       onStatusChange?.call(status);
     });
 
-    _bus.onRawMessages = (msgs) {
+    _rawSub = _bus.rawMessagesStream.listen((msgs) {
       onMessage?.call(msgs);
-    };
+    });
   }
 
   /// Connect and subscribe to a channel
@@ -52,23 +53,20 @@ class WebSocketService {
   }) async {
     _channelId = channelId;
     if (channelId > 0) {
-      _bus.addChannel('discuss.channel_$channelId');
-      _bus.addChannel('channel_$channelId');
+      _bus.subscribeDiscussChannel(channelId);
     }
     await _bus.connect();
   }
 
-  /// Disconnect this channel's subscription
+  /// Unsubscribe only if needed (channels stay subscribed on shared bus for Chat List updates)
   Future<void> disconnect() async {
-    if (_channelId > 0) {
-      _bus.removeChannel('discuss.channel_$_channelId');
-      _bus.removeChannel('channel_$_channelId');
-      _channelId = 0;
-    }
+    _channelId = 0;
   }
+
+  int get activeChannelId => _channelId;
 
   void dispose() {
     _statusSub?.cancel();
-    _eventsSub?.cancel();
+    _rawSub?.cancel();
   }
 }

@@ -1,16 +1,26 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
-import '../../../../core/network/dio_client.dart';
 import '../../../../core/network/api_constants.dart';
+import '../../../../core/network/api_error_handler.dart';
 import '../../../../core/network/api_response.dart';
+import '../../../../core/network/auth_interceptor.dart';
+import '../../../../core/network/dio_client.dart';
 import '../../../../core/network/odoo_bus_service.dart';
+import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/storage_service.dart';
-import '../../domain/models/login_response.dart';
 import '../../domain/models/api_user_model.dart';
+import '../../domain/models/login_response.dart';
 
 class AuthApiService {
-  final DioClient _dioClient = DioClient.instance;
-  final StorageService _storageService = StorageService.instance;
+  final DioClient _dioClient;
+  final StorageService _storageService;
+
+  AuthApiService({DioClient? dioClient, StorageService? storageService})
+    : _dioClient = dioClient ?? DioClient.instance,
+      _storageService = storageService ?? StorageService.instance {
+    // Register silent re-auth handler for expired tokens / cookies
+    AuthInterceptor.onAttemptRefresh = refreshSession;
+  }
 
   // Login
   Future<ApiResponse<LoginResponse>> login({
@@ -22,10 +32,7 @@ class AuthApiService {
     try {
       // 1. Update active config if server or database supplied
       if (serverUrl != null && serverUrl.trim().isNotEmpty) {
-        ApiConstants.updateConfig(
-          serverUrl: serverUrl,
-          database: database,
-        );
+        ApiConstants.updateConfig(serverUrl: serverUrl, database: database);
         await _storageService.saveServerConfig(
           serverUrl: ApiConstants.serverUrl,
           database: ApiConstants.database,
@@ -43,19 +50,33 @@ class AuthApiService {
         data: {'login': login, 'password': password},
       );
 
-      if (response.statusCode == 200) {
-        final loginResponse = LoginResponse.fromJson(response.data);
+      if (response.statusCode == 200 && response.data is Map<String, dynamic>) {
+        final data = response.data as Map<String, dynamic>;
+        final errorMsg = ApiErrorHandler.extractBodyMessage(data);
+        final result = data['result'];
+        if (result is! Map<String, dynamic> ||
+            (result['status'] != null &&
+                result['status'].toString().toLowerCase() == 'error')) {
+          return ApiResponse.error(
+            errorMsg ?? 'Invalid credentials or login rejected by server.',
+            statusCode: response.statusCode,
+          );
+        }
 
-        // Save token and user credentials/data securely
+        final loginResponse = LoginResponse.fromJson(data);
+
+        // Save token, credentials (for silent background refresh), and user data
         await _storageService.saveToken(loginResponse.sessionToken);
         await _storageService.saveCredentials(login: login, password: password);
         await _storageService.saveUserData(
           userId: loginResponse.userId,
           userName: loginResponse.userName,
           expiryTime: loginResponse.expiryTime,
+          email: login.contains('@') ? login : null,
         );
 
-        // Step 1: Call Odoo official session authentication to save session_id cookie
+        // Step 1: Authenticate Odoo web session (/web/session/authenticate)
+        // for WebSocket Bus, Discuss JSON-RPC routes, and WebRTC (/mail/rtc/*)
         await authenticateOdooSession(
           login: login,
           password: password,
@@ -65,18 +86,18 @@ class AuthApiService {
         // Step 1b: Connect to Odoo WebSocket Bus
         OdooBusService.instance.connect();
 
-        // Step 2: Sync FCM token with database
+        // Step 2: Sync FCM token with backend database
         final fcmToken = await _storageService.getFcmToken();
         if (fcmToken != null && fcmToken.isNotEmpty) {
           try {
-            debugPrint('📤 [Auth] Syncing FCM token to /api/save_fcm_token after login...');
-            final fcmResp = await _dioClient.post(
+            await _dioClient.post(
               ApiConstants.saveFcmToken,
               data: {'fcm_token': fcmToken},
             );
-            debugPrint('📥 [Auth] FCM token sync response: ${fcmResp.data}');
           } catch (e) {
-            debugPrint('⚠️ [Auth] Could not sync FCM token on login: $e');
+            if (kDebugMode) {
+              debugPrint('[Auth] Could not sync FCM token on login: $e');
+            }
           }
         }
 
@@ -87,13 +108,13 @@ class AuthApiService {
         );
       } else {
         return ApiResponse.error(
-          'Login failed',
+          ApiErrorHandler.extractBodyMessage(response.data) ?? 'Login failed',
           statusCode: response.statusCode,
         );
       }
     } on DioException catch (e) {
       return ApiResponse.error(
-        e.response?.data['message'] ?? 'Network error occurred',
+        ApiErrorHandler.extractDioMessage(e, fallback: 'Login failed'),
         statusCode: e.response?.statusCode,
       );
     } catch (e) {
@@ -101,11 +122,66 @@ class AuthApiService {
     }
   }
 
+  /// Attempt silent session renewal using securely stored credentials when a
+  /// 401/SessionExpired occurs (also supports background notification reply).
+  Future<bool> refreshSession() async {
+    try {
+      final savedLogin = await _storageService.getSavedLogin();
+      final savedPassword = await _storageService.getSavedPassword();
+      if (savedLogin == null ||
+          savedLogin.isEmpty ||
+          savedPassword == null ||
+          savedPassword.isEmpty) {
+        return false;
+      }
+
+      final response = await _dioClient.post(
+        ApiConstants.login,
+        data: {'login': savedLogin, 'password': savedPassword},
+      );
+      if (response.statusCode == 200 &&
+          response.data is Map<String, dynamic> &&
+          response.data['result'] is Map<String, dynamic>) {
+        final loginResponse = LoginResponse.fromJson(
+          response.data as Map<String, dynamic>,
+        );
+        await _storageService.saveToken(loginResponse.sessionToken);
+        await _storageService.saveUserData(
+          userId: loginResponse.userId,
+          userName: loginResponse.userName,
+          expiryTime: loginResponse.expiryTime,
+        );
+        await authenticateOdooSession(
+          login: savedLogin,
+          password: savedPassword,
+          db: ApiConstants.database,
+        );
+        return true;
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('[Auth] Silent session refresh failed: $e');
+      }
+    }
+    return false;
+  }
+
   // Logout
   Future<ApiResponse<void>> logout() async {
     try {
       await OdooBusService.instance.disconnect();
+      try {
+        await NotificationService.instance.cancelAll();
+      } catch (_) {}
+
       final response = await _dioClient.post(ApiConstants.logout);
+      // Also destroy standard Odoo web session if active
+      try {
+        await _dioClient.post(
+          ApiConstants.sessionDestroy,
+          data: {'jsonrpc': '2.0', 'params': {}},
+        );
+      } catch (_) {}
 
       await _storageService.clearAll();
 
@@ -116,20 +192,25 @@ class AuthApiService {
           statusCode: response.statusCode,
         );
       } else {
-        return ApiResponse.error(
-          'Logout failed',
+        return ApiResponse.success(
+          null,
+          message: 'Signed out locally',
           statusCode: response.statusCode,
         );
       }
     } on DioException catch (e) {
       await _storageService.clearAll();
-      return ApiResponse.error(
-        e.response?.data['message'] ?? 'Network error occurred',
+      return ApiResponse.success(
+        null,
+        message: ApiErrorHandler.extractDioMessage(
+          e,
+          fallback: 'Signed out locally',
+        ),
         statusCode: e.response?.statusCode,
       );
-    } catch (e) {
+    } catch (_) {
       await _storageService.clearAll();
-      return ApiResponse.error('An unexpected error occurred');
+      return ApiResponse.success(null, message: 'Signed out locally');
     }
   }
 
@@ -138,12 +219,29 @@ class AuthApiService {
     try {
       final response = await _dioClient.get(ApiConstants.users);
 
-      if (response.statusCode == 200) {
-        final usersResponse = UsersResponse.fromJson(response.data);
+      if (response.statusCode == 200 && response.data is Map<String, dynamic>) {
+        final data = response.data as Map<String, dynamic>;
+        final usersResponse = UsersResponse.fromJson(data);
 
-        // Cache users in local storage for offline use
-        if (response.data is Map && response.data['users'] is List) {
-          await _storageService.cacheContacts(response.data['users'] as List);
+        // Hydrate current user's avatar & email if present in users list
+        final myId = await _storageService.getUserId();
+        final myPartnerId = await _storageService.getPartnerId();
+        for (final u in usersResponse.users) {
+          if ((myId != null && u.id == myId) ||
+              (myPartnerId != null && u.partnerId == myPartnerId)) {
+            await _storageService.saveUserData(
+              userId: u.id,
+              userName: u.name,
+              partnerId: u.partnerId,
+              email: u.email,
+              avatar: u.avatar,
+            );
+            break;
+          }
+        }
+
+        if (data['users'] is List) {
+          await _storageService.cacheContacts(data['users'] as List);
         }
 
         return ApiResponse.success(
@@ -152,11 +250,15 @@ class AuthApiService {
           statusCode: response.statusCode,
         );
       } else {
-        return await _getCachedUsersFallback('Failed to fetch users');
+        return await _getCachedUsersFallback(
+          ApiErrorHandler.extractBodyMessage(response.data) ??
+              'Failed to fetch users',
+          statusCode: response.statusCode,
+        );
       }
     } on DioException catch (e) {
       return await _getCachedUsersFallback(
-        e.response?.data['message'] ?? 'Network error occurred',
+        ApiErrorHandler.extractDioMessage(e, fallback: 'Failed to fetch users'),
         statusCode: e.response?.statusCode,
       );
     } catch (e) {
@@ -171,7 +273,8 @@ class AuthApiService {
     final cached = await _storageService.getCachedContacts();
     if (cached != null && cached.isNotEmpty) {
       final users = cached
-          .map((u) => ApiUserModel.fromJson(u as Map<String, dynamic>))
+          .whereType<Map>()
+          .map((u) => ApiUserModel.fromJson(u.cast<String, dynamic>()))
           .toList();
       return ApiResponse.success(
         UsersResponse(success: true, users: users),
@@ -181,8 +284,8 @@ class AuthApiService {
     return ApiResponse.error(errorMsg, statusCode: statusCode);
   }
 
-  /// Step 1: Authenticate with Odoo official session (/web/session/authenticate)
-  /// and save session_id cookie for WebRTC (/mail/rtc/*) and WebSocket bus.
+  /// Authenticate standard Odoo web session (/web/session/authenticate)
+  /// and store `session_id` securely without overwriting `expiryTime`.
   Future<String?> authenticateOdooSession({
     required String login,
     required String password,
@@ -194,34 +297,36 @@ class AuthApiService {
         ApiConstants.sessionAuthenticate,
         data: {
           'jsonrpc': '2.0',
-          'params': {
-            'db': dbToUse,
-            'login': login,
-            'password': password,
-          },
+          'params': {'db': dbToUse, 'login': login, 'password': password},
         },
       );
 
       String? sessionId;
 
-      // 1. Try extracting session_id and partner_id from response body (Odoo json-rpc result)
       if (response.data is Map && response.data['result'] is Map) {
         final result = response.data['result'] as Map;
         sessionId = result['session_id'] as String?;
-        final pId = result['partner_id'] as int?;
-        final uId = result['uid'] as int?;
+        final pId = result['partner_id'] is int
+            ? result['partner_id'] as int
+            : int.tryParse(result['partner_id']?.toString() ?? '');
+        final uId = result['uid'] is int
+            ? result['uid'] as int
+            : int.tryParse(result['uid']?.toString() ?? '');
         final uName = result['name'] as String?;
-        if (pId != null) {
+        final username = result['username'] as String?;
+        if (pId != null || uId != null) {
+          // NOTE: expiryTime intentionally omitted so valid token expiry is preserved!
           await _storageService.saveUserData(
-            userId: uId ?? 1,
-            userName: uName ?? login,
-            expiryTime: '',
+            userId: uId ?? (await _storageService.getUserId()) ?? 0,
+            userName: uName ?? (await _storageService.getUserName()) ?? login,
             partnerId: pId,
+            email: (username != null && username.contains('@'))
+                ? username
+                : null,
           );
         }
       }
 
-      // 2. Try extracting from Set-Cookie header if not in body
       if (sessionId == null || sessionId.isEmpty) {
         final cookies = response.headers['set-cookie'];
         if (cookies != null) {
@@ -237,45 +342,57 @@ class AuthApiService {
 
       if (sessionId != null && sessionId.isNotEmpty) {
         await _storageService.saveSessionCookie(sessionId);
-        debugPrint('[AUTH] Odoo session_id cookie saved: $sessionId');
+        if (kDebugMode) {
+          debugPrint('[AUTH] Odoo session cookie stored securely.');
+        }
         return sessionId;
-      } else {
+      } else if (kDebugMode) {
         debugPrint(
-          '[AUTH] Warning: session_id could not be extracted from authenticate response',
+          '[AUTH] Warning: session_id not present in authenticate response.',
         );
       }
     } catch (e) {
-      debugPrint('[AUTH] Error during Odoo session authentication: $e');
+      if (kDebugMode) {
+        debugPrint('[AUTH] Error during Odoo session authentication: $e');
+      }
     }
     return null;
   }
 
   // Save FCM Token to backend database
-  Future<ApiResponse<Map<String, dynamic>>> saveFcmToken(String fcmToken) async {
+  Future<ApiResponse<Map<String, dynamic>>> saveFcmToken(
+    String fcmToken,
+  ) async {
     try {
       final response = await _dioClient.post(
         ApiConstants.saveFcmToken,
         data: {'fcm_token': fcmToken},
       );
 
-      if (response.statusCode == 200) {
+      if (response.statusCode == 200 && response.data is Map<String, dynamic>) {
+        final map = response.data as Map<String, dynamic>;
         return ApiResponse.success(
-          response.data as Map<String, dynamic>,
-          message: response.data['message'] ?? 'FCM token updated successfully.',
+          map,
+          message:
+              map['message']?.toString() ?? 'FCM token updated successfully.',
           statusCode: response.statusCode,
         );
       } else {
         return ApiResponse.error(
-          'Failed to update FCM token',
+          ApiErrorHandler.extractBodyMessage(response.data) ??
+              'Failed to update FCM token',
           statusCode: response.statusCode,
         );
       }
     } on DioException catch (e) {
       return ApiResponse.error(
-        e.response?.data['message'] ?? 'Network error occurred',
+        ApiErrorHandler.extractDioMessage(
+          e,
+          fallback: 'Failed to update FCM token',
+        ),
         statusCode: e.response?.statusCode,
       );
-    } catch (e) {
+    } catch (_) {
       return ApiResponse.error('An unexpected error occurred');
     }
   }

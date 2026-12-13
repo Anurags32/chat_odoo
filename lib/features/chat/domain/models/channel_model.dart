@@ -1,29 +1,62 @@
+import '../../../../core/network/api_constants.dart';
+import '../../../../core/utils/date_time_utils.dart';
+import '../../../../core/utils/html_utils.dart';
+
 class ChannelModel {
   final int id;
   final String name;
   final int partnerId;
   final List<ChatMessageModel> messages;
+  final int? lastSeenMessageId;
+  final int? otherPartnerSeenMessageId;
+  final int? otherPartnerFetchedMessageId;
+  final int unreadCount;
 
   ChannelModel({
     required this.id,
     required this.name,
     required this.partnerId,
     required this.messages,
+    this.lastSeenMessageId,
+    this.otherPartnerSeenMessageId,
+    this.otherPartnerFetchedMessageId,
+    this.unreadCount = 0,
   });
 
   factory ChannelModel.fromJson(Map<String, dynamic> json) {
+    final rawMsgs = json['messages'] as List?;
     return ChannelModel(
-      id: json['id'] as int,
-      name: json['name'] as String,
-      partnerId: json['partner_id'] as int,
+      id: (json['id'] is int)
+          ? json['id'] as int
+          : int.tryParse(json['id']?.toString() ?? '0') ?? 0,
+      name: json['name']?.toString() ?? 'Chat',
+      partnerId: (json['partner_id'] is int)
+          ? json['partner_id'] as int
+          : int.tryParse(json['partner_id']?.toString() ?? '0') ?? 0,
       messages:
-          (json['messages'] as List?)
-              ?.map(
-                (msg) => ChatMessageModel.fromJson(msg as Map<String, dynamic>),
+          rawMsgs
+              ?.whereType<Map>()
+              .map(
+                (msg) =>
+                    ChatMessageModel.fromJson(msg.cast<String, dynamic>()),
               )
               .toList() ??
           [],
+      lastSeenMessageId: _parseNullableInt(json['seen_message_id']),
+      otherPartnerSeenMessageId: _parseNullableInt(
+        json['other_seen_message_id'],
+      ),
+      otherPartnerFetchedMessageId: _parseNullableInt(
+        json['other_fetched_message_id'],
+      ),
+      unreadCount: _parseNullableInt(json['unread_count']) ?? 0,
     );
+  }
+
+  static int? _parseNullableInt(dynamic raw) {
+    if (raw == null || raw == false) return null;
+    if (raw is int) return raw;
+    return int.tryParse(raw.toString());
   }
 
   Map<String, dynamic> toJson() {
@@ -32,6 +65,12 @@ class ChannelModel {
       'name': name,
       'partner_id': partnerId,
       'messages': messages.map((msg) => msg.toJson()).toList(),
+      if (lastSeenMessageId != null) 'seen_message_id': lastSeenMessageId,
+      if (otherPartnerSeenMessageId != null)
+        'other_seen_message_id': otherPartnerSeenMessageId,
+      if (otherPartnerFetchedMessageId != null)
+        'other_fetched_message_id': otherPartnerFetchedMessageId,
+      'unread_count': unreadCount,
     };
   }
 
@@ -40,13 +79,85 @@ class ChannelModel {
     String? name,
     int? partnerId,
     List<ChatMessageModel>? messages,
+    int? lastSeenMessageId,
+    int? otherPartnerSeenMessageId,
+    int? otherPartnerFetchedMessageId,
+    int? unreadCount,
   }) {
     return ChannelModel(
       id: id ?? this.id,
       name: name ?? this.name,
       partnerId: partnerId ?? this.partnerId,
       messages: messages ?? this.messages,
+      lastSeenMessageId: lastSeenMessageId ?? this.lastSeenMessageId,
+      otherPartnerSeenMessageId:
+          otherPartnerSeenMessageId ?? this.otherPartnerSeenMessageId,
+      otherPartnerFetchedMessageId:
+          otherPartnerFetchedMessageId ?? this.otherPartnerFetchedMessageId,
+      unreadCount: unreadCount ?? this.unreadCount,
     );
+  }
+}
+
+/// Detailed emoji reaction entry tracking reactors (partner IDs & display names).
+class MessageReactionDetail {
+  final String emoji;
+  final int count;
+  final List<int> partnerIds;
+  final List<String> partnerNames;
+
+  const MessageReactionDetail({
+    required this.emoji,
+    required this.count,
+    this.partnerIds = const [],
+    this.partnerNames = const [],
+  });
+
+  bool hasReacted(int? myPartnerId) {
+    if (myPartnerId == null || myPartnerId <= 0) return false;
+    return partnerIds.contains(myPartnerId);
+  }
+
+  MessageReactionDetail copyWith({
+    String? emoji,
+    int? count,
+    List<int>? partnerIds,
+    List<String>? partnerNames,
+  }) {
+    return MessageReactionDetail(
+      emoji: emoji ?? this.emoji,
+      count: count ?? this.count,
+      partnerIds: partnerIds ?? this.partnerIds,
+      partnerNames: partnerNames ?? this.partnerNames,
+    );
+  }
+
+  factory MessageReactionDetail.fromJson(Map<String, dynamic> json) {
+    final ids = (json['partner_ids'] as List? ?? const [])
+        .map((e) => e is int ? e : int.tryParse(e.toString()) ?? 0)
+        .where((e) => e > 0)
+        .toList();
+    final names = (json['partner_names'] as List? ?? const [])
+        .map((e) => e.toString())
+        .toList();
+    final count = (json['count'] is int)
+        ? json['count'] as int
+        : (ids.isNotEmpty ? ids.length : 1);
+    return MessageReactionDetail(
+      emoji: json['emoji']?.toString() ?? json['content']?.toString() ?? '',
+      count: count,
+      partnerIds: ids,
+      partnerNames: names,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'emoji': emoji,
+      'count': count,
+      'partner_ids': partnerIds,
+      'partner_names': partnerNames,
+    };
   }
 }
 
@@ -62,10 +173,14 @@ class ChatMessageModel {
   final String? replyToAuthor;
   final int? replyToId;
   final Map<String, int> reactions;
+  final Map<String, MessageReactionDetail> reactionDetails;
   final bool isForwarded;
   final bool isDeleted;
   final bool isPinned;
-  final String deliveryStatus; // 'sending', 'sent', 'delivered', 'read'
+  final bool isStarred;
+  final bool isEdited;
+  final String deliveryStatus; // 'sending', 'sent', 'delivered', 'read', 'failed'
+  final double? uploadProgress; // 0.0 .. 1.0 while uploading attachments
 
   ChatMessageModel({
     required this.id,
@@ -79,54 +194,196 @@ class ChatMessageModel {
     this.replyToAuthor,
     this.replyToId,
     this.reactions = const {},
+    this.reactionDetails = const {},
     this.isForwarded = false,
     this.isDeleted = false,
     this.isPinned = false,
-    this.deliveryStatus = 'read',
+    this.isStarred = false,
+    this.isEdited = false,
+    this.deliveryStatus = 'sent',
+    this.uploadProgress,
   });
 
-  String get cleanBody => body.replaceAll(RegExp(r'<[^>]*>'), '').trim();
+  /// Clean plain text with HTML stripped, `<br>` converted to newlines, and entities decoded.
+  String get cleanBody => HtmlUtils.stripHtml(body);
+
+  DateTime? get parsedDate => DateTimeUtils.parseOdooDate(date);
+
+  bool get isOptimistic => id < 0;
+  bool get isFailed => deliveryStatus == 'failed';
+
+  /// Effective reactions summary map (derived from [reactionDetails] or legacy [reactions]).
+  Map<String, int> get effectiveReactions {
+    if (reactionDetails.isNotEmpty) {
+      return {
+        for (final entry in reactionDetails.entries)
+          if (entry.value.count > 0) entry.key: entry.value.count,
+      };
+    }
+    return reactions;
+  }
 
   factory ChatMessageModel.fromJson(Map<String, dynamic> json) {
-    // Parse attachments if present
-    List<MessageAttachment> parsedAttachments = [];
-    if (json['attachments'] != null && json['attachments'] is List) {
-      parsedAttachments = (json['attachments'] as List)
-          .map((a) => MessageAttachment.fromJson(a as Map<String, dynamic>))
-          .toList();
+    // Parse attachments (custom `/api/*` or Odoo 18 `attachment_ids`)
+    final List<MessageAttachment> parsedAttachments = [];
+    final rawAttachments = json['attachments'] ?? json['attachment_ids'];
+    if (rawAttachments is List) {
+      for (final a in rawAttachments) {
+        if (a is Map) {
+          parsedAttachments.add(
+            MessageAttachment.fromJson(a.cast<String, dynamic>()),
+          );
+        }
+      }
     }
 
-    // Parse reactions map
-    Map<String, int> parsedReactions = {};
-    if (json['reactions'] != null && json['reactions'] is Map) {
-      json['reactions'].forEach((k, v) {
-        if (v is int) parsedReactions[k.toString()] = v;
+    // Parse reaction details and reaction counts
+    final Map<String, int> parsedReactions = {};
+    final Map<String, MessageReactionDetail> parsedDetails = {};
+
+    if (json['reaction_details'] is Map) {
+      (json['reaction_details'] as Map).forEach((k, v) {
+        if (v is Map) {
+          final detail = MessageReactionDetail.fromJson(
+            v.cast<String, dynamic>(),
+          );
+          if (detail.emoji.isNotEmpty && detail.count > 0) {
+            parsedDetails[detail.emoji] = detail;
+            parsedReactions[detail.emoji] = detail.count;
+          }
+        }
       });
     }
 
+    if (json['reactions'] is Map) {
+      (json['reactions'] as Map).forEach((k, v) {
+        final emoji = k.toString();
+        if (v is int && v > 0) {
+          parsedReactions[emoji] = v;
+          parsedDetails.putIfAbsent(
+            emoji,
+            () => MessageReactionDetail(emoji: emoji, count: v),
+          );
+        }
+      });
+    } else if (json['reactions'] is List) {
+      // Standard Odoo 18 Store format: [{content, count, personas: [...]}]
+      for (final r in json['reactions'] as List) {
+        if (r is Map) {
+          final emoji = r['content']?.toString() ?? '';
+          if (emoji.isEmpty) continue;
+          final personas = r['personas'] as List? ?? const [];
+          final pIds = <int>[];
+          final pNames = <String>[];
+          for (final p in personas) {
+            if (p is Map) {
+              final pid = p['id'] is int
+                  ? p['id'] as int
+                  : int.tryParse(p['id']?.toString() ?? '0') ?? 0;
+              if (pid > 0) pIds.add(pid);
+              final name = p['name']?.toString();
+              if (name != null && name.isNotEmpty) pNames.add(name);
+            } else if (p is int) {
+              pIds.add(p);
+            }
+          }
+          final count = (r['count'] is int)
+              ? r['count'] as int
+              : (pIds.isNotEmpty ? pIds.length : 1);
+          if (count > 0) {
+            parsedReactions[emoji] = count;
+            parsedDetails[emoji] = MessageReactionDetail(
+              emoji: emoji,
+              count: count,
+              partnerIds: pIds,
+              partnerNames: pNames,
+            );
+          }
+        }
+      }
+    }
+
+    // Parse author (supports custom `author`, Odoo `author_id` tuple/map, or `sender_*`)
+    MessageAuthor author;
+    final rawAuthor = json['author'] ?? json['author_id'];
+    if (rawAuthor is Map) {
+      author = MessageAuthor.fromJson(rawAuthor.cast<String, dynamic>());
+    } else if (rawAuthor is List && rawAuthor.length >= 2) {
+      author = MessageAuthor(
+        id: (rawAuthor[0] is int)
+            ? rawAuthor[0] as int
+            : int.tryParse(rawAuthor[0].toString()) ?? 0,
+        name: rawAuthor[1]?.toString() ?? 'User',
+      );
+    } else {
+      author = MessageAuthor(
+        id: (json['sender_id'] is int)
+            ? json['sender_id'] as int
+            : int.tryParse(json['sender_id']?.toString() ?? '0') ?? 0,
+        name: json['sender_name']?.toString() ?? 'User',
+      );
+    }
+
+    // Parse reply parent info (supports custom `reply_to_*` or Odoo `parentMessage`/`parent_id`)
+    int? replyToId = _parseNullableInt(json['reply_to_id']);
+    String? replyToText = json['reply_to_text'] as String?;
+    String? replyToAuthor = json['reply_to_author'] as String?;
+
+    final rawParent = json['parentMessage'] ?? json['parent_id'];
+    if (rawParent is Map) {
+      replyToId ??= _parseNullableInt(rawParent['id']);
+      if (replyToText == null && rawParent['body'] is String) {
+        replyToText = HtmlUtils.stripHtml(rawParent['body'] as String);
+      }
+      if (replyToAuthor == null && rawParent['author'] is Map) {
+        replyToAuthor = rawParent['author']['name']?.toString();
+      }
+    } else if (rawParent is int) {
+      replyToId ??= rawParent;
+    } else if (rawParent is List && rawParent.isNotEmpty) {
+      replyToId ??= _parseNullableInt(rawParent.first);
+    }
+
+    final rawBody = json['body']?.toString() ?? '';
+    final pinnedAt = json['pinned_at'];
+    final isPinned =
+        json['is_pinned'] == true ||
+        (pinnedAt is String && pinnedAt.isNotEmpty && pinnedAt != 'false');
+
+    final isDeleted =
+        json['is_deleted'] == true ||
+        (rawBody.trim().isEmpty &&
+            parsedAttachments.isEmpty &&
+            json['message_type'] == 'comment');
+
     return ChatMessageModel(
-      id: json['id'] as int,
-      body: json['body'] as String? ?? '',
-      date: json['date'] as String? ?? DateTime.now().toIso8601String(),
-      channelId: json['channel_id'] as int?,
-      author: MessageAuthor.fromJson(
-        json['author'] as Map<String, dynamic>? ??
-            {
-              'id': json['sender_id'] ?? 0,
-              'name': json['sender_name'] ?? 'User',
-            },
-      ),
+      id: (json['id'] is int)
+          ? json['id'] as int
+          : int.tryParse(json['id']?.toString() ?? '0') ?? 0,
+      body: rawBody,
+      date: json['date']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
+      channelId: _parseNullableInt(json['channel_id'] ?? json['res_id']),
+      author: author,
       isMe: json['is_me'] as bool?,
       attachments: parsedAttachments,
-      replyToText: json['reply_to_text'] as String?,
-      replyToAuthor: json['reply_to_author'] as String?,
-      replyToId: json['reply_to_id'] as int?,
+      replyToText: replyToText,
+      replyToAuthor: replyToAuthor,
+      replyToId: replyToId,
       reactions: parsedReactions,
-      isForwarded: json['is_forwarded'] as bool? ?? false,
-      isDeleted: json['is_deleted'] as bool? ?? false,
-      isPinned: json['is_pinned'] as bool? ?? false,
-      deliveryStatus: json['delivery_status'] as String? ?? 'read',
+      reactionDetails: parsedDetails,
+      isForwarded: json['is_forwarded'] == true,
+      isDeleted: isDeleted,
+      isPinned: isPinned,
+      isStarred: json['is_starred'] == true || json['starred'] == true,
+      isEdited: json['is_edited'] == true,
+      deliveryStatus: json['delivery_status']?.toString() ?? 'sent',
     );
+  }
+
+  static int? _parseNullableInt(dynamic raw) {
+    if (raw == null || raw == false) return null;
+    if (raw is int) return raw;
+    return int.tryParse(raw.toString());
   }
 
   Map<String, dynamic> toJson() {
@@ -141,10 +398,16 @@ class ChatMessageModel {
       if (replyToText != null) 'reply_to_text': replyToText,
       if (replyToAuthor != null) 'reply_to_author': replyToAuthor,
       if (replyToId != null) 'reply_to_id': replyToId,
-      'reactions': reactions,
+      'reactions': effectiveReactions,
+      if (reactionDetails.isNotEmpty)
+        'reaction_details': reactionDetails.map(
+          (k, v) => MapEntry(k, v.toJson()),
+        ),
       'is_forwarded': isForwarded,
       'is_deleted': isDeleted,
       'is_pinned': isPinned,
+      'is_starred': isStarred,
+      'is_edited': isEdited,
       'delivery_status': deliveryStatus,
     };
   }
@@ -161,11 +424,26 @@ class ChatMessageModel {
     String? replyToAuthor,
     int? replyToId,
     Map<String, int>? reactions,
+    Map<String, MessageReactionDetail>? reactionDetails,
     bool? isForwarded,
     bool? isDeleted,
     bool? isPinned,
+    bool? isStarred,
+    bool? isEdited,
     String? deliveryStatus,
+    double? uploadProgress,
+    bool clearUploadProgress = false,
   }) {
+    final nextDetails = reactionDetails ?? this.reactionDetails;
+    final nextReactions =
+        reactions ??
+        (reactionDetails != null
+            ? {
+                for (final e in reactionDetails.entries)
+                  if (e.value.count > 0) e.key: e.value.count,
+              }
+            : this.reactions);
+
     return ChatMessageModel(
       id: id ?? this.id,
       body: body ?? this.body,
@@ -177,11 +455,17 @@ class ChatMessageModel {
       replyToText: replyToText ?? this.replyToText,
       replyToAuthor: replyToAuthor ?? this.replyToAuthor,
       replyToId: replyToId ?? this.replyToId,
-      reactions: reactions ?? this.reactions,
+      reactions: nextReactions,
+      reactionDetails: nextDetails,
       isForwarded: isForwarded ?? this.isForwarded,
       isDeleted: isDeleted ?? this.isDeleted,
       isPinned: isPinned ?? this.isPinned,
+      isStarred: isStarred ?? this.isStarred,
+      isEdited: isEdited ?? this.isEdited,
       deliveryStatus: deliveryStatus ?? this.deliveryStatus,
+      uploadProgress: clearUploadProgress
+          ? null
+          : (uploadProgress ?? this.uploadProgress),
     );
   }
 }
@@ -194,12 +478,15 @@ class MessageAuthor {
   MessageAuthor({required this.id, required this.name, this.avatar});
 
   factory MessageAuthor.fromJson(Map<String, dynamic> json) {
+    final rawAvatar = json['avatar'];
     return MessageAuthor(
       id: (json['id'] is int)
           ? json['id'] as int
           : (int.tryParse(json['id']?.toString() ?? '') ?? 0),
-      name: json['name'] as String? ?? 'User',
-      avatar: json['avatar'] as String?,
+      name: json['name']?.toString() ?? 'User',
+      avatar: (rawAvatar is String && rawAvatar != 'false' && rawAvatar.isNotEmpty)
+          ? rawAvatar
+          : null,
     );
   }
 
@@ -214,6 +501,7 @@ class MessageAttachment {
   final String mimetype;
   final String? data; // Base64 encoded file data
   final String? url;
+  final String? localPath;
   final int? fileSize;
 
   MessageAttachment({
@@ -222,66 +510,124 @@ class MessageAttachment {
     required this.mimetype,
     this.data,
     this.url,
+    this.localPath,
     this.fileSize,
   });
 
+  String get extension {
+    final idx = filename.lastIndexOf('.');
+    if (idx == -1 || idx == filename.length - 1) return '';
+    return filename.substring(idx + 1).toLowerCase();
+  }
+
+  String? get resolvedDownloadUrl {
+    if (url != null && url!.isNotEmpty) {
+      if (url!.startsWith('http://') || url!.startsWith('https://')) {
+        return url;
+      }
+      return '${ApiConstants.serverUrl}${url!.startsWith('/') ? '' : '/'}$url';
+    }
+    if (id != null && id! > 0) {
+      return ApiConstants.attachmentDownloadUrl(id!);
+    }
+    return null;
+  }
+
+  String? get resolvedImageUrl {
+    if (url != null && url!.isNotEmpty) {
+      if (url!.startsWith('http://') || url!.startsWith('https://')) {
+        return url;
+      }
+      return '${ApiConstants.serverUrl}${url!.startsWith('/') ? '' : '/'}$url';
+    }
+    if (id != null && id! > 0) {
+      return ApiConstants.attachmentImageUrl(id!);
+    }
+    return null;
+  }
+
   bool get isImage =>
       mimetype.startsWith('image/') ||
-      filename.toLowerCase().endsWith('.jpg') ||
-      filename.toLowerCase().endsWith('.jpeg') ||
-      filename.toLowerCase().endsWith('.png') ||
-      filename.toLowerCase().endsWith('.webp') ||
-      filename.toLowerCase().endsWith('.gif');
+      const {'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'heic'}.contains(
+        extension,
+      );
 
   bool get isVideo =>
       mimetype.startsWith('video/') ||
-      filename.toLowerCase().endsWith('.mp4') ||
-      filename.toLowerCase().endsWith('.mov') ||
-      filename.toLowerCase().endsWith('.mkv');
+      const {'mp4', 'mov', 'mkv', 'webm', 'avi', '3gp', 'm4v'}.contains(
+        extension,
+      );
 
   bool get isAudio =>
       mimetype.startsWith('audio/') ||
-      filename.toLowerCase().endsWith('.m4a') ||
-      filename.toLowerCase().endsWith('.mp3') ||
-      filename.toLowerCase().endsWith('.wav') ||
-      filename.toLowerCase().endsWith('.aac') ||
-      filename.toLowerCase().endsWith('.ogg');
+      const {'m4a', 'mp3', 'wav', 'aac', 'ogg', 'opus', 'webm'}.contains(
+        extension,
+      ) && !isVideo;
 
-  bool get isPdf =>
-      mimetype.contains('pdf') || filename.toLowerCase().endsWith('.pdf');
+  bool get isPdf => mimetype.contains('pdf') || extension == 'pdf';
 
   bool get isDocument => !isImage && !isVideo && !isAudio;
 
   String get formattedSize {
     if (fileSize == null || fileSize! <= 0) {
       if (data != null && data!.isNotEmpty) {
-        // Approximate size from base64 string
         final approxBytes = (data!.length * 3) ~/ 4;
-        return _formatBytes(approxBytes);
+        return formatBytes(approxBytes);
       }
       return '';
     }
-    return _formatBytes(fileSize!);
+    return formatBytes(fileSize!);
   }
 
-  static String _formatBytes(int bytes) {
+  static String formatBytes(int bytes) {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
+  MessageAttachment copyWith({
+    int? id,
+    String? filename,
+    String? mimetype,
+    String? data,
+    String? url,
+    String? localPath,
+    int? fileSize,
+  }) {
+    return MessageAttachment(
+      id: id ?? this.id,
+      filename: filename ?? this.filename,
+      mimetype: mimetype ?? this.mimetype,
+      data: data ?? this.data,
+      url: url ?? this.url,
+      localPath: localPath ?? this.localPath,
+      fileSize: fileSize ?? this.fileSize,
+    );
+  }
+
   factory MessageAttachment.fromJson(Map<String, dynamic> json) {
     return MessageAttachment(
-      id: json['id'] as int?,
+      id: (json['id'] is int)
+          ? json['id'] as int
+          : int.tryParse(json['id']?.toString() ?? ''),
       filename:
-          json['filename'] as String? ?? json['name'] as String? ?? 'file',
+          json['filename']?.toString() ??
+          json['name']?.toString() ??
+          'file',
       mimetype:
-          json['mimetype'] as String? ??
-          json['content_type'] as String? ??
+          json['mimetype']?.toString() ??
+          json['content_type']?.toString() ??
           'application/octet-stream',
-      data: json['data'] as String?,
-      url: json['url'] as String?,
-      fileSize: json['file_size'] as int? ?? json['size'] as int?,
+      data: json['data'] is String ? json['data'] as String : null,
+      url: json['url'] is String ? json['url'] as String : null,
+      localPath: json['local_path'] is String ? json['local_path'] as String : null,
+      fileSize: (json['file_size'] is int)
+          ? json['file_size'] as int
+          : (json['size'] is int
+                ? json['size'] as int
+                : int.tryParse(
+                    (json['file_size'] ?? json['size'])?.toString() ?? '',
+                  )),
     );
   }
 
@@ -292,6 +638,7 @@ class MessageAttachment {
       'mimetype': mimetype,
       if (data != null) 'data': data,
       if (url != null) 'url': url,
+      if (localPath != null) 'local_path': localPath,
       if (fileSize != null) 'file_size': fileSize,
     };
   }
@@ -306,7 +653,9 @@ class ChannelResponse {
   factory ChannelResponse.fromJson(Map<String, dynamic> json) {
     return ChannelResponse(
       success: json['success'] as bool? ?? true,
-      channel: ChannelModel.fromJson(json['channel'] as Map<String, dynamic>),
+      channel: ChannelModel.fromJson(
+        (json['channel'] as Map).cast<String, dynamic>(),
+      ),
     );
   }
 }
@@ -325,12 +674,19 @@ class SendMessageResponse {
   });
 
   factory SendMessageResponse.fromJson(Map<String, dynamic> json) {
+    final msgMap = json['message'];
     return SendMessageResponse(
       success: json['success'] as bool? ?? true,
-      messageId: json['message_id'] as int? ?? 0,
-      attachmentCount: json['attachment_count'] as int? ?? 0,
-      message: json['message'] != null
-          ? ChatMessageModel.fromJson(json['message'] as Map<String, dynamic>)
+      messageId: (json['message_id'] is int)
+          ? json['message_id'] as int
+          : (msgMap is Map && msgMap['id'] is int
+                ? msgMap['id'] as int
+                : int.tryParse(json['message_id']?.toString() ?? '0') ?? 0),
+      attachmentCount: (json['attachment_count'] is int)
+          ? json['attachment_count'] as int
+          : int.tryParse(json['attachment_count']?.toString() ?? '0') ?? 0,
+      message: msgMap is Map
+          ? ChatMessageModel.fromJson(msgMap.cast<String, dynamic>())
           : null,
     );
   }

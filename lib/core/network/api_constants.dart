@@ -1,10 +1,10 @@
+import '../../config.dart';
 import 'dio_client.dart';
 
 class ApiConstants {
-  // Default fallback server and database
-  static String _serverUrl =
-      'https://sanitizer-marsupial-delegator.ngrok-free.dev';
-  static String _database = 'test18';
+  // Dynamic server and database initialized from environment defaults
+  static String _serverUrl = CallConfig.defaultBaseUrl;
+  static String _database = CallConfig.defaultDb;
 
   static String get serverUrl => _serverUrl;
   static String get database => _database;
@@ -15,7 +15,7 @@ class ApiConstants {
 
   // WebSocket URL (Must use wss:// or ws:// scheme with Odoo 18 version query param)
   static String get wsUrl {
-    String url = '$_serverUrl/websocket?version=$wsVersion';
+    final url = '$_serverUrl/websocket?version=$wsVersion';
     if (url.startsWith('https://')) {
       return url.replaceFirst('https://', 'wss://');
     } else if (url.startsWith('http://')) {
@@ -26,14 +26,48 @@ class ApiConstants {
 
   static String get wsOrigin => _serverUrl;
 
-  // Odoo Session & WebRTC Endpoints
-  static String get sessionAuthenticate => '$_serverUrl/web/session/authenticate';
+  // ── Standard Odoo 18 Session & Discuss Endpoints ─────────────────────────
+  static String get sessionAuthenticate =>
+      '$_serverUrl/web/session/authenticate';
+  static String get sessionDestroy => '$_serverUrl/web/session/destroy';
   static String get databaseList => '$_serverUrl/web/database/list';
   static String get webrtcPingChannel => '$_serverUrl/discuss/channel/ping';
 
-  // Custom webrtc_call module endpoints
+  /// Standard Odoo 18 Discuss JSON-RPC endpoints (authenticated via session_id)
+  static String get discussNotifyTyping =>
+      '$_serverUrl/discuss/channel/notify_typing';
+  static String get discussMarkAsRead =>
+      '$_serverUrl/discuss/channel/mark_as_read';
+  static String get discussSetLastSeen =>
+      '$_serverUrl/discuss/channel/set_last_seen_message';
+  static String get discussChannelMessages =>
+      '$_serverUrl/discuss/channel/messages';
+  static String get discussSetMessagePin =>
+      '$_serverUrl/discuss/channel/set_message_pin';
+  static String get discussChannelMute => '$_serverUrl/discuss/channel/mute';
+  static String get discussChannelFold => '$_serverUrl/discuss/channel/fold';
+  static String get discussAddMembers =>
+      '$_serverUrl/web/dataset/call_kw/discuss.channel/add_members';
+  static String get mailMessageReaction => '$_serverUrl/mail/message/reaction';
+  static String get mailMessageUpdateContent =>
+      '$_serverUrl/mail/message/update_content';
+  static String get mailMessagePost => '$_serverUrl/mail/message/post';
+  static String get mailMessageToggleStar =>
+      '$_serverUrl/web/dataset/call_kw/mail.message/toggle_message_starred';
+
+  static String attachmentDownloadUrl(int attachmentId) =>
+      '$_serverUrl/web/content/$attachmentId?download=true';
+  static String attachmentImageUrl(int attachmentId, {int? width, int? height}) {
+    if (width != null && height != null) {
+      return '$_serverUrl/web/image/$attachmentId/${width}x$height';
+    }
+    return '$_serverUrl/web/content/$attachmentId';
+  }
+
+  // ── Custom webrtc_call module endpoints ──────────────────────────────────
   static String get webrtcIceServers => '$_serverUrl/webrtc/ice_servers';
-  static String get webrtcDeviceRegister => '$_serverUrl/webrtc/device/register';
+  static String get webrtcDeviceRegister =>
+      '$_serverUrl/webrtc/device/register';
   static String get webrtcCallStart => '$_serverUrl/webrtc/call/start';
   static String get webrtcCallAccept => '$_serverUrl/webrtc/call/accept';
   static String get webrtcCallReject => '$_serverUrl/webrtc/call/reject';
@@ -42,7 +76,7 @@ class ApiConstants {
   static String get webrtcSignal => '$_serverUrl/webrtc/signal';
   static String get webrtcCallHistory => '$_serverUrl/webrtc/call/history';
 
-  // Endpoints
+  // ── Custom Odoo REST /api/* Endpoints (Preserved for 100% Compatibility) ─
   static const String login = '/login';
   static const String logout = '/logout';
   static const String saveFcmToken = '/save_fcm_token';
@@ -60,19 +94,26 @@ class ApiConstants {
   // Timeouts
   static const Duration connectTimeout = Duration(seconds: 30);
   static const Duration receiveTimeout = Duration(seconds: 30);
-  static const Duration sendTimeout = Duration(seconds: 30);
+  static const Duration sendTimeout = Duration(seconds: 60);
 
-  /// Dynamically update server URL and database from user login or saved settings
+  /// Normalize and validate a server URL string.
+  static String normalizeServerUrl(String raw) {
+    var trimmed = raw.trim();
+    while (trimmed.endsWith('/')) {
+      trimmed = trimmed.substring(0, trimmed.length - 1);
+    }
+    if (trimmed.isNotEmpty &&
+        !trimmed.startsWith('http://') &&
+        !trimmed.startsWith('https://')) {
+      trimmed = 'https://$trimmed';
+    }
+    return trimmed;
+  }
+
+  /// Dynamically update server URL and database from user login or saved settings.
   static void updateConfig({String? serverUrl, String? database}) {
     if (serverUrl != null && serverUrl.trim().isNotEmpty) {
-      String trimmed = serverUrl.trim();
-      if (trimmed.endsWith('/')) {
-        trimmed = trimmed.substring(0, trimmed.length - 1);
-      }
-      if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
-        trimmed = 'https://$trimmed';
-      }
-      _serverUrl = trimmed;
+      _serverUrl = normalizeServerUrl(serverUrl);
     }
     if (database != null && database.trim().isNotEmpty) {
       _database = database.trim();

@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:nspl_odoo/core/theme/app_colors.dart';
 import 'package:nspl_odoo/features/chat/data/services/attachment_service.dart';
@@ -6,11 +7,13 @@ import 'package:nspl_odoo/features/chat/domain/models/channel_model.dart';
 class DocumentBubbleWidget extends StatefulWidget {
   final MessageAttachment attachment;
   final bool isMe;
+  final double? uploadProgress;
 
   const DocumentBubbleWidget({
     super.key,
     required this.attachment,
     required this.isMe,
+    this.uploadProgress,
   });
 
   @override
@@ -18,11 +21,20 @@ class DocumentBubbleWidget extends StatefulWidget {
 }
 
 class _DocumentBubbleWidgetState extends State<DocumentBubbleWidget> {
-  bool _isLoading = false;
+  bool _isDownloading = false;
+  double _downloadProgress = 0.0;
+  CancelToken? _cancelToken;
+
+  @override
+  void dispose() {
+    if (_cancelToken != null && !_cancelToken!.isCancelled) {
+      _cancelToken!.cancel('disposed');
+    }
+    super.dispose();
+  }
 
   IconData _getFileIcon() {
-    final ext = widget.attachment.filename.split('.').last.toLowerCase();
-    switch (ext) {
+    switch (widget.attachment.extension) {
       case 'pdf':
         return Icons.picture_as_pdf_rounded;
       case 'doc':
@@ -38,14 +50,15 @@ class _DocumentBubbleWidgetState extends State<DocumentBubbleWidget> {
       case 'zip':
       case 'rar':
         return Icons.folder_zip_rounded;
+      case 'txt':
+        return Icons.article_rounded;
       default:
         return Icons.insert_drive_file_rounded;
     }
   }
 
   Color _getIconColor() {
-    final ext = widget.attachment.filename.split('.').last.toLowerCase();
-    switch (ext) {
+    switch (widget.attachment.extension) {
       case 'pdf':
         return Colors.redAccent;
       case 'doc':
@@ -55,121 +68,242 @@ class _DocumentBubbleWidgetState extends State<DocumentBubbleWidget> {
       case 'xlsx':
       case 'csv':
         return Colors.green;
+      case 'ppt':
+      case 'pptx':
+        return Colors.deepOrangeAccent;
       case 'zip':
       case 'rar':
-        return Colors.orangeAccent;
+        return Colors.amber;
       default:
         return AppColors.primary;
     }
   }
 
   Future<void> _openFile() async {
-    setState(() => _isLoading = true);
+    _cancelToken = CancelToken();
+    setState(() {
+      _isDownloading = true;
+      _downloadProgress = 0.0;
+    });
     try {
-      final success = await AttachmentService.instance.openAttachment(
+      final result = await AttachmentService.instance.openAttachmentDetailed(
         widget.attachment,
+        cancelToken: _cancelToken,
+        onProgress: (p) {
+          if (mounted) setState(() => _downloadProgress = p);
+        },
       );
-      if (!success && mounted) {
+      if (!result.success && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Could not open document'),
+          SnackBar(
+            content: Text(result.error ?? 'Could not open document'),
             backgroundColor: AppColors.error,
           ),
         );
       }
     } finally {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted) {
+        setState(() {
+          _isDownloading = false;
+          _downloadProgress = 0.0;
+        });
+      }
+    }
+  }
+
+  void _cancelDownload() {
+    _cancelToken?.cancel('user_cancelled');
+  }
+
+  Future<void> _shareFile() async {
+    setState(() => _isDownloading = true);
+    try {
+      final res = await AttachmentService.instance.shareAttachment(
+        widget.attachment,
+        onProgress: (p) {
+          if (mounted) setState(() => _downloadProgress = p);
+        },
+      );
+      if (!res.success && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(res.error ?? 'Could not share document'),
+            backgroundColor: AppColors.error,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isDownloading = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final extLabel = widget.attachment.extension.isNotEmpty
+        ? widget.attachment.extension.toUpperCase()
+        : 'FILE';
+    final isUploading =
+        widget.uploadProgress != null && widget.uploadProgress! < 1.0;
+    final activeProgress = isUploading
+        ? widget.uploadProgress!
+        : (_isDownloading ? _downloadProgress : null);
 
     return InkWell(
-      onTap: _isLoading ? null : _openFile,
+      onTap: (_isDownloading || isUploading) ? null : _openFile,
       borderRadius: BorderRadius.circular(12),
       child: Container(
-        width: 230,
+        constraints: const BoxConstraints(minWidth: 210, maxWidth: 260),
         padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
           color: widget.isMe
-              ? Colors.white.withValues(alpha: 0.15)
+              ? Colors.white.withValues(alpha: 0.16)
               : (isDark
                     ? AppColors.darkSurfaceElevated
                     : AppColors.lightSurfaceElevated),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
             color: widget.isMe
-                ? Colors.white.withValues(alpha: 0.2)
+                ? Colors.white.withValues(alpha: 0.22)
                 : (isDark ? AppColors.darkBorder : AppColors.lightBorder),
           ),
         ),
-        child: Row(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 40,
-              height: 40,
-              decoration: BoxDecoration(
-                color: _getIconColor().withValues(alpha: 0.15),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Center(
-                child: Icon(_getFileIcon(), color: _getIconColor(), size: 24),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    widget.attachment.filename,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: widget.isMe
-                          ? Colors.white
-                          : (isDark
-                                ? AppColors.darkTextPrimary
-                                : AppColors.lightTextPrimary),
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+            Row(
+              children: [
+                Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: _getIconColor().withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(10),
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    widget.attachment.formattedSize.isNotEmpty
-                        ? widget.attachment.formattedSize
-                        : 'Tap to view',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: widget.isMe
-                          ? Colors.white70
-                          : (isDark
-                                ? AppColors.darkTextSecondary
-                                : AppColors.lightTextSecondary),
+                  child: Center(
+                    child: Icon(
+                      _getFileIcon(),
+                      color: _getIconColor(),
+                      size: 24,
                     ),
                   ),
-                ],
-              ),
-            ),
-            if (_isLoading)
-              const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: Colors.white,
                 ),
-              )
-            else
-              Icon(
-                Icons.arrow_downward_rounded,
-                size: 18,
-                color: widget.isMe ? Colors.white70 : AppColors.grey,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        widget.attachment.filename,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: widget.isMe
+                              ? Colors.white
+                              : (isDark
+                                    ? AppColors.darkTextPrimary
+                                    : AppColors.lightTextPrimary),
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 3),
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: _getIconColor().withValues(alpha: 0.2),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              extLabel,
+                              style: TextStyle(
+                                fontSize: 9,
+                                fontWeight: FontWeight.w800,
+                                color: widget.isMe
+                                    ? Colors.white
+                                    : _getIconColor(),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              isUploading
+                                  ? 'Uploading ${(widget.uploadProgress! * 100).round()}%'
+                                  : (widget.attachment.formattedSize.isNotEmpty
+                                        ? widget.attachment.formattedSize
+                                        : 'Tap to open'),
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: widget.isMe
+                                    ? Colors.white70
+                                    : (isDark
+                                          ? AppColors.darkTextSecondary
+                                          : AppColors.lightTextSecondary),
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                if (_isDownloading)
+                  IconButton(
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: widget.isMe ? Colors.white : AppColors.primary,
+                    ),
+                    tooltip: 'Cancel download',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 28,
+                      minHeight: 28,
+                    ),
+                    onPressed: _cancelDownload,
+                  )
+                else if (!isUploading)
+                  IconButton(
+                    icon: Icon(
+                      Icons.share_outlined,
+                      size: 18,
+                      color: widget.isMe ? Colors.white70 : AppColors.grey,
+                    ),
+                    tooltip: 'Share document',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 28,
+                      minHeight: 28,
+                    ),
+                    onPressed: _shareFile,
+                  ),
+              ],
+            ),
+            if (activeProgress != null) ...[
+              const SizedBox(height: 8),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: activeProgress > 0 ? activeProgress : null,
+                  minHeight: 3,
+                  backgroundColor: widget.isMe
+                      ? Colors.white24
+                      : AppColors.primary.withValues(alpha: 0.15),
+                  valueColor: AlwaysStoppedAnimation<Color>(
+                    widget.isMe ? Colors.white : AppColors.primary,
+                  ),
+                ),
               ),
+            ],
           ],
         ),
       ),

@@ -1,27 +1,45 @@
 /// Odoo Discuss WebRTC Call Configuration
 ///
-/// Use this file to configure your Odoo backend connection parameters.
-/// Never hardcode 'localhost' because the mobile phone must reach Odoo over the network (e.g., via ngrok).
+/// Configure environment overrides via `--dart-define`:
+///   flutter run --dart-define=ODOO_BASE_URL=https://odoo.yourcompany.com \
+///               --dart-define=ODOO_DB=production
+///
+/// Never commit real production credentials in source control.
 library;
 
 class CallConfig {
-  /// Base HTTPS ngrok URL for Odoo (never hardcode localhost)
-  static const String defaultBaseUrl =
-      'https://sanitizer-marsupial-delegator.ngrok-free.dev';
+  /// Default Base HTTPS URL for Odoo (overridable via --dart-define=ODOO_BASE_URL
+  /// and dynamically via the Login screen Server Settings).
+  static const String defaultBaseUrl = String.fromEnvironment(
+    'ODOO_BASE_URL',
+    defaultValue: 'https://sanitizer-marsupial-delegator.ngrok-free.dev',
+  );
 
-  /// Odoo Database Name
-  static const String defaultDb = 'test18';
+  /// Default Odoo Database Name (overridable via --dart-define=ODOO_DB).
+  static const String defaultDb = String.fromEnvironment(
+    'ODOO_DB',
+    defaultValue: 'test18',
+  );
 
-  /// Default Login Username / Email for the Flutter Buddy
-  static const String defaultLogin = 'buddy@example.com';
+  /// Optional dev-only login prefill (empty in production builds).
+  static const String defaultLogin = String.fromEnvironment(
+    'ODOO_DEV_LOGIN',
+    defaultValue: '',
+  );
 
-  /// Default Password for the Flutter Buddy
-  static const String defaultPassword = 'admin';
+  /// Optional dev-only password prefill (empty in production builds).
+  static const String defaultPassword = String.fromEnvironment(
+    'ODOO_DEV_PASSWORD',
+    defaultValue: '',
+  );
 
-  /// Default Odoo Discuss Channel ID where Admin and Buddy connect
-  static const int defaultChannelId = 4;
+  /// Optional fallback Discuss Channel ID (0 means none hardcoded).
+  static const int defaultChannelId = int.fromEnvironment(
+    'ODOO_DEFAULT_CHANNEL_ID',
+    defaultValue: 0,
+  );
 
-  /// Fallback STUN servers when Odoo mail.ice.server returns empty
+  /// Fallback STUN servers when Odoo mail.ice.server returns empty.
   static const List<Map<String, dynamic>> stunFallback = [
     {
       'urls': [
@@ -34,20 +52,8 @@ class CallConfig {
   ];
 
   /// Fallback TURN servers used when Odoo mail.ice.server does not provide active TURN credentials.
-  /// Configure your Coturn, Metered, or Twilio TURN credentials here or in Odoo's mail.ice.server table.
-  static const List<Map<String, dynamic>> turnFallback = [
-    // Example Coturn or custom TURN relay configuration:
-    // {
-    //   'urls': [
-    //     'turn:your-turn-domain.com:3478?transport=udp',
-    //     'turn:your-turn-domain.com:3478?transport=tcp',
-    //     'turns:your-turn-domain.com:5349?transport=tcp',
-    //   ],
-    //   'username': 'your-turn-username',
-    //   'credential': 'your-turn-password',
-    // },
-  ];
+  static const List<Map<String, dynamic>> turnFallback = [];
 
-  /// Timeout in seconds before issuing an automatic ICE diagnosis
+  /// Timeout in seconds before issuing an automatic ICE diagnosis.
   static const int iceTimeoutSeconds = 20;
 }

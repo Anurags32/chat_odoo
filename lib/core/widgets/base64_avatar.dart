@@ -1,13 +1,20 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import '../theme/app_colors.dart';
 
+/// Performance-optimized Base64 avatar widget with bounded LRU decoding cache
+/// so `base64Decode()` never executes redundantly on every frame/rebuild.
 class Base64Avatar extends StatelessWidget {
   final String? base64String;
   final double radius;
   final String fallbackText;
   final Color? backgroundColor;
   final Color? textColor;
+
+  static final LinkedHashMap<String, MemoryImage> _cache = LinkedHashMap();
+  static const int _maxCacheEntries = 120;
 
   const Base64Avatar({
     super.key,
@@ -18,18 +25,25 @@ class Base64Avatar extends StatelessWidget {
     this.textColor,
   });
 
-  Uint8List? _decodeBase64() {
-    if (base64String == null ||
-        base64String!.isEmpty ||
-        base64String == 'false' ||
-        base64String == 'null' ||
-        base64String!.length < 50) {
+  MemoryImage? _resolveImage() {
+    final raw = base64String;
+    if (raw == null ||
+        raw.isEmpty ||
+        raw == 'false' ||
+        raw == 'null' ||
+        raw.length < 50) {
       return null;
     }
 
+    final key = '${raw.length}_${raw.substring(0, 24)}_${raw.hashCode}';
+    final existing = _cache.remove(key);
+    if (existing != null) {
+      _cache[key] = existing;
+      return existing;
+    }
+
     try {
-      // Remove data:image prefix if present
-      String cleanBase64 = base64String!.trim();
+      var cleanBase64 = raw.trim();
       if (cleanBase64.contains(',')) {
         cleanBase64 = cleanBase64.split(',').last;
       }
@@ -38,8 +52,13 @@ class Base64Avatar extends StatelessWidget {
       if (bytes.length < 8 || !_isValidImageHeader(bytes)) {
         return null;
       }
-      return bytes;
-    } catch (e) {
+      final provider = MemoryImage(bytes);
+      _cache[key] = provider;
+      while (_cache.length > _maxCacheEntries) {
+        _cache.remove(_cache.keys.first);
+      }
+      return provider;
+    } catch (_) {
       return null;
     }
   }
@@ -49,13 +68,24 @@ class Base64Avatar extends StatelessWidget {
     // JPEG: FF D8 FF
     if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) return true;
     // PNG: 89 50 4E 47
-    if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) return true;
-    // GIF: 47 49 46 (GIF87a / GIF89a)
+    if (bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return true;
+    }
+    // GIF: 47 49 46
     if (bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46) return true;
-    // WEBP: 52 49 46 46 ... 57 45 42 50 (RIFF....WEBP)
+    // WEBP: RIFF....WEBP
     if (bytes.length >= 12 &&
-        bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
-        bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50) {
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
       return true;
     }
     // BMP: 42 4D
@@ -66,25 +96,24 @@ class Base64Avatar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final imageBytes = _decodeBase64();
+    final imageProvider = _resolveImage();
 
-    if (imageBytes != null) {
+    if (imageProvider != null) {
       return CircleAvatar(
         radius: radius,
-        backgroundImage: MemoryImage(imageBytes),
-        backgroundColor: backgroundColor ?? Colors.grey[300],
-        onBackgroundImageError: (exception, stackTrace) {
-          debugPrint('Error loading avatar image: $exception');
-        },
+        backgroundImage: imageProvider,
+        backgroundColor: backgroundColor ?? AppColors.primarySubtle,
+        onBackgroundImageError: (_, __) {},
       );
     }
 
-    // Fallback to text avatar
     return CircleAvatar(
       radius: radius,
-      backgroundColor: backgroundColor ?? Colors.blue,
+      backgroundColor: backgroundColor ?? AppColors.primary,
       child: Text(
-        fallbackText.isNotEmpty ? fallbackText[0].toUpperCase() : '?',
+        fallbackText.trim().isNotEmpty
+            ? fallbackText.trim()[0].toUpperCase()
+            : '?',
         style: TextStyle(
           color: textColor ?? Colors.white,
           fontSize: radius * 0.8,

@@ -1,19 +1,34 @@
-// Group Member Model
+import '../../../../core/utils/date_time_utils.dart';
+import '../../../../core/utils/html_utils.dart';
 import '../../../chat/domain/models/channel_model.dart';
 
 class GroupMember {
   final int partnerId;
   final String name;
+  final String? avatar;
+  final String? imStatus;
 
   GroupMember({
     required this.partnerId,
     required this.name,
+    this.avatar,
+    this.imStatus,
   });
 
   factory GroupMember.fromJson(Map<String, dynamic> json) {
+    final rawAvatar = json['avatar'];
     return GroupMember(
-      partnerId: json['partner_id'] as int,
-      name: json['name'] as String,
+      partnerId: (json['partner_id'] is int)
+          ? json['partner_id'] as int
+          : int.tryParse(
+                (json['partner_id'] ?? json['id'])?.toString() ?? '0',
+              ) ??
+              0,
+      name: json['name']?.toString() ?? 'Member',
+      avatar: (rawAvatar is String && rawAvatar != 'false' && rawAvatar.isNotEmpty)
+          ? rawAvatar
+          : null,
+      imStatus: json['im_status'] as String?,
     );
   }
 
@@ -21,11 +36,12 @@ class GroupMember {
     return {
       'partner_id': partnerId,
       'name': name,
+      if (avatar != null) 'avatar': avatar,
+      if (imStatus != null) 'im_status': imStatus,
     };
   }
 }
 
-// Last message info returned inside group object
 class GroupLastMessage {
   final int id;
   final String body;
@@ -42,18 +58,34 @@ class GroupLastMessage {
   });
 
   factory GroupLastMessage.fromJson(Map<String, dynamic> json) {
-    final author = json['author'] as Map<String, dynamic>;
+    final author = (json['author'] is Map)
+        ? (json['author'] as Map).cast<String, dynamic>()
+        : const <String, dynamic>{};
     return GroupLastMessage(
-      id: json['id'] as int,
-      body: json['body'] as String,
-      date: DateTime.parse(json['date'] as String),
-      authorId: author['id'] as int,
-      authorName: author['name'] as String,
+      id: (json['id'] is int)
+          ? json['id'] as int
+          : int.tryParse(json['id']?.toString() ?? '0') ?? 0,
+      body: json['body']?.toString() ?? '',
+      date:
+          DateTimeUtils.parseOdooDate(json['date']?.toString()) ??
+          DateTime.now(),
+      authorId: (author['id'] is int)
+          ? author['id'] as int
+          : int.tryParse(author['id']?.toString() ?? '0') ?? 0,
+      authorName: author['name']?.toString() ?? 'User',
     );
   }
 
-  // Strip HTML tags from body
-  String get plainBody => body.replaceAll(RegExp(r'<[^>]*>'), '');
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'body': body,
+      'date': date.toUtc().toIso8601String(),
+      'author': {'id': authorId, 'name': authorName},
+    };
+  }
+
+  String get plainBody => HtmlUtils.stripHtml(body);
 }
 
 class GroupModel {
@@ -78,26 +110,65 @@ class GroupModel {
   });
 
   factory GroupModel.fromJson(Map<String, dynamic> json) {
-    // last_message_date can be an object or null
     GroupLastMessage? lastMsg;
-    final rawLastMsg = json['last_message_date'];
-    if (rawLastMsg != null && rawLastMsg is Map<String, dynamic>) {
-      lastMsg = GroupLastMessage.fromJson(rawLastMsg);
+    final rawLastMsg = json['last_message_date'] ?? json['last_message'];
+    if (rawLastMsg is Map) {
+      lastMsg = GroupLastMessage.fromJson(rawLastMsg.cast<String, dynamic>());
     }
 
+    final rawDesc = json['description'];
+    final rawAvatar = json['avatar'];
+    final rawMembers = json['members'] as List?;
+
     return GroupModel(
-      channelId: json['channel_id'] as int,
-      name: json['group_name'] as String,
-      memberCount: json['member_count'] as int,
-      members: json['members'] != null
-          ? (json['members'] as List)
-              .map((m) => GroupMember.fromJson(m as Map<String, dynamic>))
-              .toList()
+      channelId: (json['channel_id'] is int)
+          ? json['channel_id'] as int
+          : int.tryParse((json['channel_id'] ?? json['id'])?.toString() ?? '0') ??
+              0,
+      name:
+          json['group_name']?.toString() ??
+          json['name']?.toString() ??
+          'Group',
+      memberCount: (json['member_count'] is int)
+          ? json['member_count'] as int
+          : int.tryParse(json['member_count']?.toString() ?? '') ??
+              (rawMembers?.length ?? 0),
+      members: rawMembers
+          ?.whereType<Map>()
+          .map((m) => GroupMember.fromJson(m.cast<String, dynamic>()))
+          .toList(),
+      description: (rawDesc is String && rawDesc != 'false' && rawDesc.isNotEmpty)
+          ? rawDesc
           : null,
-      description: json['description'] as String?,
-      avatar: json['avatar'] as String?,
+      avatar: (rawAvatar is String && rawAvatar != 'false' && rawAvatar.isNotEmpty)
+          ? rawAvatar
+          : null,
       lastMessageInfo: lastMsg,
-      unreadCount: json['unread_count'] as int? ?? 0,
+      unreadCount: (json['unread_count'] is int)
+          ? json['unread_count'] as int
+          : int.tryParse(json['unread_count']?.toString() ?? '0') ?? 0,
+    );
+  }
+
+  GroupModel copyWith({
+    int? channelId,
+    String? name,
+    int? memberCount,
+    List<GroupMember>? members,
+    String? description,
+    String? avatar,
+    GroupLastMessage? lastMessageInfo,
+    int? unreadCount,
+  }) {
+    return GroupModel(
+      channelId: channelId ?? this.channelId,
+      name: name ?? this.name,
+      memberCount: memberCount ?? this.memberCount,
+      members: members ?? this.members,
+      description: description ?? this.description,
+      avatar: avatar ?? this.avatar,
+      lastMessageInfo: lastMessageInfo ?? this.lastMessageInfo,
+      unreadCount: unreadCount ?? this.unreadCount,
     );
   }
 
@@ -109,17 +180,16 @@ class GroupModel {
       'members': members?.map((m) => m.toJson()).toList(),
       'description': description,
       'avatar': avatar,
+      if (lastMessageInfo != null) 'last_message_date': lastMessageInfo!.toJson(),
       'unread_count': unreadCount,
     };
   }
 
-  // Convenience getters for UI backward compatibility
   String get id => channelId.toString();
   String? get lastMessage => lastMessageInfo?.plainBody;
   DateTime? get lastMessageTime => lastMessageInfo?.date;
 }
 
-// API Response Models
 class GetAllGroupsResponse {
   final bool success;
   final int totalGroups;
@@ -132,12 +202,16 @@ class GetAllGroupsResponse {
   });
 
   factory GetAllGroupsResponse.fromJson(Map<String, dynamic> json) {
+    final list = (json['groups'] as List? ?? const [])
+        .whereType<Map>()
+        .map((g) => GroupModel.fromJson(g.cast<String, dynamic>()))
+        .toList();
     return GetAllGroupsResponse(
-      success: json['success'] as bool,
-      totalGroups: json['total_groups'] as int,
-      groups: (json['groups'] as List)
-          .map((g) => GroupModel.fromJson(g as Map<String, dynamic>))
-          .toList(),
+      success: json['success'] as bool? ?? true,
+      totalGroups: (json['total_groups'] is int)
+          ? json['total_groups'] as int
+          : list.length,
+      groups: list,
     );
   }
 }
@@ -146,15 +220,14 @@ class CreateGroupResponse {
   final bool success;
   final GroupModel group;
 
-  CreateGroupResponse({
-    required this.success,
-    required this.group,
-  });
+  CreateGroupResponse({required this.success, required this.group});
 
   factory CreateGroupResponse.fromJson(Map<String, dynamic> json) {
     return CreateGroupResponse(
-      success: json['success'] as bool,
-      group: GroupModel.fromJson(json['group'] as Map<String, dynamic>),
+      success: json['success'] as bool? ?? true,
+      group: GroupModel.fromJson(
+        (json['group'] as Map).cast<String, dynamic>(),
+      ),
     );
   }
 }
@@ -164,20 +237,35 @@ class SendGroupMessageResponse {
   final int messageId;
   final int groupId;
   final int attachmentCount;
+  final ChatMessageModel? message;
 
   SendGroupMessageResponse({
     required this.success,
     required this.messageId,
     required this.groupId,
     required this.attachmentCount,
+    this.message,
   });
 
   factory SendGroupMessageResponse.fromJson(Map<String, dynamic> json) {
+    final msgMap = json['message'];
     return SendGroupMessageResponse(
-      success: json['success'] as bool,
-      messageId: json['message_id'] as int,
-      groupId: json['group_id'] as int,
-      attachmentCount: json['attachment_count'] as int,
+      success: json['success'] as bool? ?? true,
+      messageId: (json['message_id'] is int)
+          ? json['message_id'] as int
+          : int.tryParse(json['message_id']?.toString() ?? '0') ?? 0,
+      groupId: (json['group_id'] is int)
+          ? json['group_id'] as int
+          : int.tryParse(
+                (json['group_id'] ?? json['channel_id'])?.toString() ?? '0',
+              ) ??
+              0,
+      attachmentCount: (json['attachment_count'] is int)
+          ? json['attachment_count'] as int
+          : int.tryParse(json['attachment_count']?.toString() ?? '0') ?? 0,
+      message: msgMap is Map
+          ? ChatMessageModel.fromJson(msgMap.cast<String, dynamic>())
+          : null,
     );
   }
 }
@@ -187,57 +275,106 @@ class GroupMessage {
   final String body;
   final int senderId;
   final String senderName;
+  final String? senderAvatar;
   final DateTime date;
   final bool isMe;
-  final List<dynamic> attachments;
+  final List<MessageAttachment> attachments;
+  final String? replyToText;
+  final String? replyToAuthor;
+  final int? replyToId;
+  final Map<String, MessageReactionDetail> reactionDetails;
+  final bool isForwarded;
+  final bool isDeleted;
+  final bool isPinned;
+  final bool isStarred;
+  final bool isEdited;
+  final String deliveryStatus;
 
   GroupMessage({
     required this.messageId,
     required this.body,
     required this.senderId,
     required this.senderName,
+    this.senderAvatar,
     required this.date,
     required this.isMe,
-    required this.attachments,
+    this.attachments = const [],
+    this.replyToText,
+    this.replyToAuthor,
+    this.replyToId,
+    this.reactionDetails = const {},
+    this.isForwarded = false,
+    this.isDeleted = false,
+    this.isPinned = false,
+    this.isStarred = false,
+    this.isEdited = false,
+    this.deliveryStatus = 'sent',
   });
 
   factory GroupMessage.fromJson(Map<String, dynamic> json) {
-    // Parse author object
-    final author = json['author'] as Map<String, dynamic>;
-    
+    final chatMsg = ChatMessageModel.fromJson({
+      ...json,
+      'id': json['id'] ?? json['message_id'] ?? 0,
+    });
+    return GroupMessage.fromChatMessage(chatMsg);
+  }
+
+  factory GroupMessage.fromChatMessage(ChatMessageModel m) {
     return GroupMessage(
-      messageId: json['id'] as int,
-      body: json['body'] as String,
-      senderId: author['id'] as int,
-      senderName: author['name'] as String,
-      date: DateTime.parse(json['date'] as String),
-      isMe: json['is_me'] as bool,
-      attachments: json['attachments'] as List<dynamic>,
+      messageId: m.id,
+      body: m.body,
+      senderId: m.author.id,
+      senderName: m.author.name,
+      senderAvatar: m.author.avatar,
+      date: m.parsedDate ?? DateTime.now(),
+      isMe: m.isMe ?? false,
+      attachments: m.attachments,
+      replyToText: m.replyToText,
+      replyToAuthor: m.replyToAuthor,
+      replyToId: m.replyToId,
+      reactionDetails: m.reactionDetails,
+      isForwarded: m.isForwarded,
+      isDeleted: m.isDeleted,
+      isPinned: m.isPinned,
+      isStarred: m.isStarred,
+      isEdited: m.isEdited,
+      deliveryStatus: m.deliveryStatus,
     );
   }
 
-  // Strip HTML tags from body
-  String get plainBody {
-    return body.replaceAll(RegExp(r'<[^>]*>'), '');
-  }
+  String get plainBody => HtmlUtils.stripHtml(body);
 
-  ChatMessageModel toChatMessageModel() {
+  ChatMessageModel toChatMessageModel({int? channelId}) {
     return ChatMessageModel(
       id: messageId,
       body: body,
-      date: date.toIso8601String(),
-      author: MessageAuthor(id: senderId, name: senderName),
+      date: date.toUtc().toIso8601String(),
+      channelId: channelId,
+      author: MessageAuthor(
+        id: senderId,
+        name: senderName,
+        avatar: senderAvatar,
+      ),
       isMe: isMe,
-      attachments: attachments.map((a) {
-        if (a is MessageAttachment) return a;
-        if (a is Map<String, dynamic>) return MessageAttachment.fromJson(a);
-        return MessageAttachment(
-          filename: 'attachment',
-          mimetype: 'application/octet-stream',
-        );
-      }).toList(),
+      attachments: attachments,
+      replyToText: replyToText,
+      replyToAuthor: replyToAuthor,
+      replyToId: replyToId,
+      reactionDetails: reactionDetails,
+      reactions: {
+        for (final e in reactionDetails.entries)
+          if (e.value.count > 0) e.key: e.value.count,
+      },
+      isForwarded: isForwarded,
+      isDeleted: isDeleted,
+      isPinned: isPinned,
+      isStarred: isStarred,
+      isEdited: isEdited,
+      deliveryStatus: deliveryStatus,
     );
   }
+
+  Map<String, dynamic> toJson() => toChatMessageModel().toJson();
 }
 
 class GetGroupMessagesResponse {
@@ -254,14 +391,23 @@ class GetGroupMessagesResponse {
   });
 
   factory GetGroupMessagesResponse.fromJson(Map<String, dynamic> json) {
-    final channel = json['channel'] as Map<String, dynamic>;
-    
+    final channel = json['channel'] is Map
+        ? (json['channel'] as Map).cast<String, dynamic>()
+        : json;
+    final rawMsgs = (channel['messages'] as List?) ?? const [];
+
     return GetGroupMessagesResponse(
-      success: json['success'] as bool,
-      channelId: channel['id'] as int,
-      channelName: channel['name'] as String,
-      messages: (channel['messages'] as List)
-          .map((msg) => GroupMessage.fromJson(msg as Map<String, dynamic>))
+      success: json['success'] as bool? ?? true,
+      channelId: (channel['id'] is int)
+          ? channel['id'] as int
+          : int.tryParse(
+                (channel['id'] ?? json['group_id'])?.toString() ?? '0',
+              ) ??
+              0,
+      channelName: channel['name']?.toString() ?? 'Group',
+      messages: rawMsgs
+          .whereType<Map>()
+          .map((msg) => GroupMessage.fromJson(msg.cast<String, dynamic>()))
           .toList(),
     );
   }
@@ -280,9 +426,11 @@ class LeaveGroupResponse {
 
   factory LeaveGroupResponse.fromJson(Map<String, dynamic> json) {
     return LeaveGroupResponse(
-      success: json['success'] as bool,
-      message: json['message'] as String,
-      remainingMembers: json['remaining_members'] as int,
+      success: json['success'] as bool? ?? true,
+      message: json['message']?.toString() ?? 'Left group successfully',
+      remainingMembers: (json['remaining_members'] is int)
+          ? json['remaining_members'] as int
+          : int.tryParse(json['remaining_members']?.toString() ?? '0') ?? 0,
     );
   }
 }

@@ -1,95 +1,160 @@
 import 'package:flutter/material.dart';
 import 'package:nspl_odoo/core/theme/app_colors.dart';
-import 'package:nspl_odoo/features/chat/data/services/attachment_service.dart';
 import 'package:nspl_odoo/features/chat/domain/models/channel_model.dart';
+import 'in_app_video_player_screen.dart';
 
 class VideoBubbleWidget extends StatelessWidget {
   final MessageAttachment attachment;
   final bool isMe;
+  final double? uploadProgress;
 
   const VideoBubbleWidget({
     super.key,
     required this.attachment,
     required this.isMe,
+    this.uploadProgress,
   });
 
   @override
   Widget build(BuildContext context) {
+    final isUploading = uploadProgress != null && uploadProgress! < 1.0;
+
     return GestureDetector(
-      onTap: () async {
-        final success = await AttachmentService.instance.openAttachment(
-          attachment,
-        );
-        if (!success && context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Could not play video'),
-              backgroundColor: AppColors.error,
-            ),
-          );
-        }
-      },
+      onTap: isUploading
+          ? null
+          : () {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) =>
+                      InAppVideoPlayerScreen(attachment: attachment),
+                ),
+              );
+            },
       child: Container(
-        width: 220,
-        height: 140,
+        width: 230,
+        height: 145,
         decoration: BoxDecoration(
-          color: Colors.black87,
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF1E1B4B), Color(0xFF0F172A)],
+          ),
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
         ),
         child: Stack(
           alignment: Alignment.center,
           children: [
-            // Center Play Button
-            Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.25),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(
-                Icons.play_arrow_rounded,
-                color: Colors.white,
-                size: 32,
-              ),
-            ),
-            // Bottom Information Overlay
+            // Top-left VIDEO badge
             Positioned(
               left: 8,
-              right: 8,
-              bottom: 8,
-              child: Row(
-                children: [
-                  const Icon(
-                    Icons.videocam_rounded,
-                    size: 16,
-                    color: Colors.white70,
-                  ),
-                  const SizedBox(width: 4),
-                  Expanded(
-                    child: Text(
-                      attachment.filename,
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: Colors.white,
-                        fontWeight: FontWeight.w500,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+              top: 8,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.videocam_rounded,
+                      size: 13,
+                      color: AppColors.accentTealLight,
                     ),
-                  ),
-                  if (attachment.formattedSize.isNotEmpty) ...[
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 4),
                     Text(
-                      attachment.formattedSize,
+                      attachment.extension.isNotEmpty
+                          ? attachment.extension.toUpperCase()
+                          : 'VIDEO',
                       style: const TextStyle(
                         fontSize: 10,
-                        color: Colors.white70,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
                       ),
                     ),
                   ],
-                ],
+                ),
+              ),
+            ),
+
+            // Center Play / Upload Progress
+            if (isUploading)
+              SizedBox(
+                width: 48,
+                height: 48,
+                child: CircularProgressIndicator(
+                  value: uploadProgress,
+                  strokeWidth: 3,
+                  color: Colors.white,
+                  backgroundColor: Colors.white24,
+                ),
+              )
+            else
+              Container(
+                width: 52,
+                height: 52,
+                decoration: BoxDecoration(
+                  color: AppColors.primary.withValues(alpha: 0.9),
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: AppColors.primary.withValues(alpha: 0.4),
+                      blurRadius: 12,
+                    ),
+                  ],
+                ),
+                child: const Icon(
+                  Icons.play_arrow_rounded,
+                  color: Colors.white,
+                  size: 32,
+                ),
+              ),
+
+            // Bottom Information Overlay
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                decoration: const BoxDecoration(
+                  borderRadius: BorderRadius.vertical(
+                    bottom: Radius.circular(12),
+                  ),
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.transparent, Colors.black87],
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        attachment.filename,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.white,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (attachment.formattedSize.isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      Text(
+                        attachment.formattedSize,
+                        style: const TextStyle(
+                          fontSize: 10,
+                          color: Colors.white70,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
               ),
             ),
           ],

@@ -2,9 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../../core/network/api_constants.dart';
+import '../../../../core/network/odoo_bus_service.dart';
 import '../../../../core/router/app_router.dart';
+import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../../../core/theme/app_colors.dart';
+import '../../../../core/theme/theme_provider.dart';
+import '../../../../core/widgets/base64_avatar.dart';
 import '../../../auth/data/providers/auth_api_provider.dart';
 
 class ProfileScreen extends ConsumerStatefulWidget {
@@ -18,7 +22,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   Map<String, dynamic>? _userData;
   String? _serverUrl;
   String? _database;
-  String _selectedStatus = 'online';
+  Map<String, dynamic> _notifCaps = const {};
   bool _isLoading = true;
 
   @override
@@ -31,11 +35,14 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     final data = await StorageService.instance.getUserData();
     final server = await StorageService.instance.getServerUrl();
     final db = await StorageService.instance.getDatabase();
+    final caps = await NotificationService.instance.getNativeCapabilities();
 
+    if (!mounted) return;
     setState(() {
       _userData = data;
       _serverUrl = server ?? ApiConstants.serverUrl;
       _database = db ?? ApiConstants.database;
+      _notifCaps = caps;
       _isLoading = false;
     });
   }
@@ -94,9 +101,13 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final themeMode = ref.watch(themeModeProvider);
     final userName = _userData?['user_name'] as String? ?? 'User';
     final userId = _userData?['user_id']?.toString() ?? 'N/A';
-    final email = _userData?['email'] as String? ?? 'user@odoo.internal';
+    final partnerId = _userData?['partner_id']?.toString();
+    final email = _userData?['email'] as String?;
+    final avatar = _userData?['avatar'] as String?;
+    final notifEnabled = _notifCaps['areNotificationsEnabled'] as bool?;
 
     if (_isLoading) {
       return const Center(child: CircularProgressIndicator());
@@ -116,272 +127,390 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-        child: Column(
-          children: [
-            // User Avatar & Name Card
-            Container(
-              padding: const EdgeInsets.all(24),
-              decoration: BoxDecoration(
-                color: isDark ? AppColors.darkSurface : AppColors.lightSurface,
-                borderRadius: BorderRadius.circular(24),
-                border: Border.all(
-                  color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: isDark ? 0.3 : 0.04),
-                    blurRadius: 16,
-                    offset: const Offset(0, 4),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: Column(
+              children: [
+                // User Avatar & Name Card
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(24),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? AppColors.darkSurface
+                        : AppColors.lightSurface,
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(
+                      color: isDark
+                          ? AppColors.darkBorder
+                          : AppColors.lightBorder,
+                    ),
                   ),
-                ],
-              ),
-              child: Column(
-                children: [
-                  Stack(
+                  child: Column(
                     children: [
-                      Container(
-                        width: 90,
-                        height: 90,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: AppColors.primaryGradient,
-                          boxShadow: [
-                            BoxShadow(
-                              color: AppColors.primary.withValues(alpha: 0.35),
-                              blurRadius: 20,
-                              offset: const Offset(0, 6),
-                            ),
-                          ],
-                        ),
-                        child: Center(
-                          child: Text(
-                            userName.isNotEmpty
-                                ? userName[0].toUpperCase()
-                                : 'U',
-                            style: const TextStyle(
-                              fontSize: 38,
-                              fontWeight: FontWeight.bold,
-                              color: Colors.white,
-                            ),
-                          ),
-                        ),
+                      StreamBuilder<BusStatus>(
+                        stream: OdooBusService.instance.statusStream,
+                        initialData: OdooBusService.instance.status,
+                        builder: (context, snapshot) {
+                          final connected = snapshot.data == BusStatus.connected;
+                          return Stack(
+                            children: [
+                              Base64Avatar(
+                                base64String: avatar,
+                                fallbackText: userName,
+                                radius: 44,
+                              ),
+                              Positioned(
+                                right: 2,
+                                bottom: 2,
+                                child: Container(
+                                  width: 20,
+                                  height: 20,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: connected
+                                        ? AppColors.online
+                                        : AppColors.away,
+                                    border: Border.all(
+                                      color: isDark
+                                          ? AppColors.darkSurface
+                                          : Colors.white,
+                                      width: 3,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        },
                       ),
-                      Positioned(
-                        right: 2,
-                        bottom: 2,
-                        child: Container(
-                          width: 22,
-                          height: 22,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: _selectedStatus == 'online'
-                                ? AppColors.online
-                                : (_selectedStatus == 'away'
-                                      ? AppColors.away
-                                      : AppColors.offline),
-                            border: Border.all(
-                              color: isDark
-                                  ? AppColors.darkSurface
-                                  : Colors.white,
-                              width: 3,
-                            ),
+                      const SizedBox(height: 16),
+                      Text(
+                        userName,
+                        style: TextStyle(
+                          fontSize: 22,
+                          fontWeight: FontWeight.w700,
+                          color: isDark
+                              ? AppColors.darkTextPrimary
+                              : AppColors.lightTextPrimary,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                      if (email != null && email.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          email,
+                          style: TextStyle(
+                            fontSize: 14,
+                            color: isDark
+                                ? AppColors.darkTextSecondary
+                                : AppColors.lightTextSecondary,
                           ),
                         ),
+                      ],
+                      const SizedBox(height: 14),
+                      StreamBuilder<BusStatus>(
+                        stream: OdooBusService.instance.statusStream,
+                        initialData: OdooBusService.instance.status,
+                        builder: (context, snapshot) {
+                          final busStatus =
+                              snapshot.data ?? OdooBusService.instance.status;
+                          final isOnline = busStatus == BusStatus.connected;
+                          final label = isOnline
+                              ? 'Connected to Odoo Live Bus'
+                              : (busStatus == BusStatus.connecting
+                                    ? 'Connecting to Odoo Bus...'
+                                    : 'Disconnected — Tap to Reconnect');
+                          return InkWell(
+                            onTap: () {
+                              if (isOnline) {
+                                OdooBusService.instance.sendPresenceUpdate(
+                                  inactivityPeriodMs: 0,
+                                );
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Presence synced with Odoo Discuss',
+                                    ),
+                                  ),
+                                );
+                              } else {
+                                OdooBusService.instance.connect();
+                              }
+                            },
+                            borderRadius: BorderRadius.circular(20),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: (isOnline
+                                        ? AppColors.online
+                                        : AppColors.away)
+                                    .withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    width: 8,
+                                    height: 8,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: isOnline
+                                          ? AppColors.online
+                                          : AppColors.away,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    label,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: isOnline
+                                          ? AppColors.online
+                                          : AppColors.away,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
                       ),
                     ],
                   ),
-                  const SizedBox(height: 16),
-                  Text(
-                    userName,
-                    style: TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.w700,
-                      color: isDark
-                          ? AppColors.darkTextPrimary
-                          : AppColors.lightTextPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    email,
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: isDark
-                          ? AppColors.darkTextSecondary
-                          : AppColors.lightTextSecondary,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
+                ),
+                const SizedBox(height: 20),
 
-                  // Presence Status Picker
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
+                // Appearance Card
+                _buildSectionHeader('APPEARANCE & NOTIFICATIONS', isDark),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? AppColors.darkSurface
+                        : AppColors.lightSurface,
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
                       color: isDark
-                          ? AppColors.darkSurfaceElevated
-                          : AppColors.lightSurfaceElevated,
-                      borderRadius: BorderRadius.circular(30),
+                          ? AppColors.darkBorder
+                          : AppColors.lightBorder,
                     ),
-                    child: DropdownButtonHideUnderline(
-                      child: DropdownButton<String>(
-                        value: _selectedStatus,
-                        icon: const Icon(Icons.arrow_drop_down_rounded),
-                        dropdownColor: isDark
-                            ? AppColors.darkSurface
-                            : AppColors.lightSurface,
-                        items: [
-                          _buildStatusMenuItem(
-                            'online',
-                            'Online',
-                            AppColors.online,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Theme Mode',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        child: SegmentedButton<ThemeMode>(
+                          segments: const [
+                            ButtonSegment(
+                              value: ThemeMode.system,
+                              label: Text('System'),
+                              icon: Icon(Icons.brightness_auto_rounded, size: 16),
+                            ),
+                            ButtonSegment(
+                              value: ThemeMode.light,
+                              label: Text('Light'),
+                              icon: Icon(Icons.light_mode_rounded, size: 16),
+                            ),
+                            ButtonSegment(
+                              value: ThemeMode.dark,
+                              label: Text('Dark'),
+                              icon: Icon(Icons.dark_mode_rounded, size: 16),
+                            ),
+                          ],
+                          selected: {themeMode},
+                          onSelectionChanged: (set) {
+                            ref
+                                .read(themeModeProvider.notifier)
+                                .setThemeMode(set.first);
+                          },
+                        ),
+                      ),
+                      const Divider(height: 24),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: AppColors.primary.withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(10),
                           ),
-                          _buildStatusMenuItem('away', 'Away', AppColors.away),
-                          _buildStatusMenuItem(
-                            'offline',
-                            'Offline',
-                            AppColors.offline,
+                          child: const Icon(
+                            Icons.notifications_outlined,
+                            size: 18,
+                            color: AppColors.primary,
                           ),
-                        ],
-                        onChanged: (val) {
-                          if (val != null) {
-                            setState(() {
-                              _selectedStatus = val;
-                            });
-                          }
+                        ),
+                        title: const Text(
+                          'Push & Quick Reply Notifications',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        subtitle: Text(
+                          notifEnabled == true
+                              ? 'Enabled (Direct Reply ready)'
+                              : (notifEnabled == false
+                                    ? 'Disabled — tap to request permission'
+                                    : 'Tap to check notification permissions'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: notifEnabled == true
+                                ? AppColors.success
+                                : AppColors.grey,
+                          ),
+                        ),
+                        trailing: const Icon(Icons.chevron_right_rounded),
+                        onTap: () async {
+                          final granted = await NotificationService.instance
+                              .requestPermissions();
+                          await _loadProfileData();
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                granted
+                                    ? 'Notifications enabled'
+                                    : 'Enable notifications in device settings',
+                              ),
+                            ),
+                          );
                         },
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 20),
+
+                // Odoo Backend Information Card
+                _buildSectionHeader('ODOO BACKEND CONNECTION', isDark),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? AppColors.darkSurface
+                        : AppColors.lightSurface,
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
+                      color: isDark
+                          ? AppColors.darkBorder
+                          : AppColors.lightBorder,
+                    ),
+                  ),
+                  child: Column(
+                    children: [
+                      _buildInfoRow(
+                        icon: Icons.dns_rounded,
+                        title: 'Server URL',
+                        value: _serverUrl ?? 'N/A',
+                        isDark: isDark,
+                      ),
+                      const Divider(height: 22),
+                      _buildInfoRow(
+                        icon: Icons.storage_rounded,
+                        title: 'Database',
+                        value: _database ?? 'N/A',
+                        isDark: isDark,
+                      ),
+                      const Divider(height: 22),
+                      _buildInfoRow(
+                        icon: Icons.badge_outlined,
+                        title: 'User / Partner ID',
+                        value: partnerId != null
+                            ? 'User #$userId • Partner #$partnerId'
+                            : 'User #$userId',
+                        isDark: isDark,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 20),
+
+                // Security & App Card
+                _buildSectionHeader('SECURITY & APPLICATION', isDark),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? AppColors.darkSurface
+                        : AppColors.lightSurface,
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
+                      color: isDark
+                          ? AppColors.darkBorder
+                          : AppColors.lightBorder,
+                    ),
+                  ),
+                  child: Column(
+                    children: [
+                      _buildInfoRow(
+                        icon: Icons.verified_user_outlined,
+                        title: 'Session Token & Cookie Storage',
+                        value: 'Encrypted Keychain / Keystore Only',
+                        isDark: isDark,
+                        color: AppColors.success,
+                      ),
+                      const Divider(height: 22),
+                      _buildInfoRow(
+                        icon: Icons.info_outline_rounded,
+                        title: 'Application',
+                        value: 'Virupaksh IT Solution v1.0.0',
+                        isDark: isDark,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 24),
+
+                // Sign Out Button
+                SizedBox(
+                  width: double.infinity,
+                  height: 50,
+                  child: OutlinedButton.icon(
+                    onPressed: _showLogoutConfirmation,
+                    icon: const Icon(
+                      Icons.logout_rounded,
+                      color: AppColors.error,
+                    ),
+                    label: const Text(
+                      'Sign Out',
+                      style: TextStyle(
+                        color: AppColors.error,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: AppColors.error, width: 1.5),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
                       ),
                     ),
                   ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 20),
-
-            // Odoo Backend Information Tile
-            _buildSectionHeader('ODOO BACKEND CONNECTION', isDark),
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(18),
-              decoration: BoxDecoration(
-                color: isDark ? AppColors.darkSurface : AppColors.lightSurface,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
                 ),
-              ),
-              child: Column(
-                children: [
-                  _buildInfoRow(
-                    icon: Icons.dns_rounded,
-                    title: 'Server URL',
-                    value: _serverUrl ?? 'N/A',
-                    isDark: isDark,
-                  ),
-                  const Divider(height: 24),
-                  _buildInfoRow(
-                    icon: Icons.storage_rounded,
-                    title: 'Database',
-                    value: _database ?? 'N/A',
-                    isDark: isDark,
-                  ),
-                  const Divider(height: 24),
-                  _buildInfoRow(
-                    icon: Icons.badge_outlined,
-                    title: 'User ID',
-                    value: '#$userId',
-                    isDark: isDark,
-                  ),
-                ],
-              ),
+                const SizedBox(height: 32),
+              ],
             ),
-            const SizedBox(height: 20),
-
-            // App & Security Tile
-            _buildSectionHeader('APPLICATION', isDark),
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(18),
-              decoration: BoxDecoration(
-                color: isDark ? AppColors.darkSurface : AppColors.lightSurface,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
-                ),
-              ),
-              child: Column(
-                children: [
-                  _buildInfoRow(
-                    icon: Icons.verified_user_outlined,
-                    title: 'Session Storage',
-                    value: 'Encrypted Keychain / Keystore',
-                    isDark: isDark,
-                    color: AppColors.success,
-                  ),
-                  const Divider(height: 24),
-                  _buildInfoRow(
-                    icon: Icons.info_outline_rounded,
-                    title: 'App Version',
-                    value: '1.0.0 (Virupaksh Build)',
-                    isDark: isDark,
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 24),
-
-            // Sign Out Button
-            SizedBox(
-              width: double.infinity,
-              height: 50,
-              child: OutlinedButton.icon(
-                onPressed: _showLogoutConfirmation,
-                icon: const Icon(Icons.logout_rounded, color: AppColors.error),
-                label: const Text(
-                  'Sign Out',
-                  style: TextStyle(
-                    color: AppColors.error,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                style: OutlinedButton.styleFrom(
-                  side: const BorderSide(color: AppColors.error, width: 1.5),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 32),
-          ],
+          ),
         ),
-      ),
-    );
-  }
-
-  DropdownMenuItem<String> _buildStatusMenuItem(
-    String value,
-    String label,
-    Color dotColor,
-  ) {
-    return DropdownMenuItem<String>(
-      value: value,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 10,
-            height: 10,
-            decoration: BoxDecoration(shape: BoxShape.circle, color: dotColor),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            label,
-            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-          ),
-        ],
       ),
     );
   }

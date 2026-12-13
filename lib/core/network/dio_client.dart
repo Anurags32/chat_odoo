@@ -23,24 +23,29 @@ class DioClient {
       ),
     );
 
-    // Add interceptors
     _dio.interceptors.add(AuthInterceptor());
-    _dio.interceptors.add(
-      PrettyDioLogger(
-        requestHeader: true,
-        requestBody: true,
-        responseBody: true,
-        responseHeader: false,
-        error: true,
-        compact: true,
-        maxWidth: 90,
-        logPrint: (object) {
-          // Colorful logging
-          debugPrint('\x1B[36m$object\x1B[0m'); // Cyan color
-        },
-      ),
-    );
+
+    // Only log concise HTTP metadata in debug mode — never expose Authorization,
+    // Cookie headers, passwords, or private chat payloads in logs.
+    if (kDebugMode) {
+      _dio.interceptors.add(
+        PrettyDioLogger(
+          requestHeader: false,
+          requestBody: false,
+          responseBody: false,
+          responseHeader: false,
+          error: true,
+          compact: true,
+          maxWidth: 90,
+          logPrint: (object) => debugPrint(object.toString()),
+        ),
+      );
+    }
   }
+
+  /// Create an isolated [DioClient] backed by a custom [Dio] instance (for testing).
+  @visibleForTesting
+  DioClient.withDio(Dio dio) : _dio = dio;
 
   static DioClient get instance {
     _instance ??= DioClient._();
@@ -53,81 +58,65 @@ class DioClient {
     _dio.options.baseUrl = newBaseUrl;
   }
 
-  // GET request
   Future<Response> get(
     String path, {
     Map<String, dynamic>? queryParameters,
     Options? options,
+    ProgressCallback? onReceiveProgress,
+    CancelToken? cancelToken,
   }) async {
-    try {
-      final response = await _dio.get(
-        path,
-        queryParameters: queryParameters,
-        options: options,
-      );
-      return response;
-    } catch (e) {
-      rethrow;
-    }
+    return _dio.get(
+      path,
+      queryParameters: queryParameters,
+      options: options,
+      onReceiveProgress: onReceiveProgress,
+      cancelToken: cancelToken,
+    );
   }
 
-  // POST request
   Future<Response> post(
     String path, {
     dynamic data,
     Map<String, dynamic>? queryParameters,
     Options? options,
+    ProgressCallback? onSendProgress,
+    CancelToken? cancelToken,
   }) async {
-    try {
-      final response = await _dio.post(
-        path,
-        data: data,
-        queryParameters: queryParameters,
-        options: options,
-      );
-      return response;
-    } catch (e) {
-      rethrow;
-    }
+    return _dio.post(
+      path,
+      data: data,
+      queryParameters: queryParameters,
+      options: options,
+      onSendProgress: onSendProgress,
+      cancelToken: cancelToken,
+    );
   }
 
-  // PUT request
   Future<Response> put(
     String path, {
     dynamic data,
     Map<String, dynamic>? queryParameters,
     Options? options,
   }) async {
-    try {
-      final response = await _dio.put(
-        path,
-        data: data,
-        queryParameters: queryParameters,
-        options: options,
-      );
-      return response;
-    } catch (e) {
-      rethrow;
-    }
+    return _dio.put(
+      path,
+      data: data,
+      queryParameters: queryParameters,
+      options: options,
+    );
   }
 
-  // DELETE request
   Future<Response> delete(
     String path, {
     dynamic data,
     Map<String, dynamic>? queryParameters,
     Options? options,
   }) async {
-    try {
-      final response = await _dio.delete(
-        path,
-        data: data,
-        queryParameters: queryParameters,
-        options: options,
-      );
-      return response;
-    } catch (e) {
-      rethrow;
-    }
+    return _dio.delete(
+      path,
+      data: data,
+      queryParameters: queryParameters,
+      options: options,
+    );
   }
 }
