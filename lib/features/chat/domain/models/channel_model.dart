@@ -324,21 +324,43 @@ class ChatMessageModel {
       );
     }
 
-    // Parse reply parent info (supports custom `reply_to_*` or Odoo `parentMessage`/`parent_id`)
+    // Parse reply parent info (supports custom `reply_to*`, `parent_message`,
+    // and Odoo 18 `parentMessage` / `parent_id` as Map, int, or [id, label] tuple).
     int? replyToId = _parseNullableInt(json['reply_to_id']);
-    String? replyToText = json['reply_to_text'] as String?;
-    String? replyToAuthor = json['reply_to_author'] as String?;
+    String? replyToText = _cleanOptionalText(json['reply_to_text']);
+    String? replyToAuthor = _cleanOptionalText(json['reply_to_author']);
 
-    final rawParent = json['parentMessage'] ?? json['parent_id'];
+    final rawParent =
+        json['parentMessage'] ??
+        json['parent_message'] ??
+        json['reply_to'] ??
+        json['parent_id'];
     if (rawParent is Map) {
-      replyToId ??= _parseNullableInt(rawParent['id']);
-      if (replyToText == null && rawParent['body'] is String) {
-        replyToText = HtmlUtils.stripHtml(rawParent['body'] as String);
+      final parentMap = rawParent.cast<String, dynamic>();
+      replyToId ??= _parseNullableInt(parentMap['id'] ?? parentMap['message_id']);
+      if (replyToText == null) {
+        final rawParentBody = parentMap['body']?.toString() ?? '';
+        final stripped = HtmlUtils.stripHtml(rawParentBody).trim();
+        if (stripped.isNotEmpty) {
+          replyToText = stripped;
+        } else {
+          replyToText = _describeParentAttachments(
+            parentMap['attachments'] ?? parentMap['attachment_ids'],
+          );
+        }
       }
-      if (replyToAuthor == null && rawParent['author'] is Map) {
-        replyToAuthor = rawParent['author']['name']?.toString();
+      if (replyToAuthor == null) {
+        final pAuthor = parentMap['author'] ?? parentMap['author_id'];
+        if (pAuthor is Map) {
+          replyToAuthor = _cleanOptionalText(pAuthor['name']);
+        } else if (pAuthor is List && pAuthor.length >= 2) {
+          replyToAuthor = _cleanOptionalText(pAuthor[1]);
+        }
+        replyToAuthor ??= _cleanOptionalText(
+          parentMap['author_name'] ?? parentMap['sender_name'],
+        );
       }
-    } else if (rawParent is int) {
+    } else if (rawParent is int && rawParent > 0) {
       replyToId ??= rawParent;
     } else if (rawParent is List && rawParent.isNotEmpty) {
       replyToId ??= _parseNullableInt(rawParent.first);
@@ -384,6 +406,80 @@ class ChatMessageModel {
     if (raw == null || raw == false) return null;
     if (raw is int) return raw;
     return int.tryParse(raw.toString());
+  }
+
+  static String? _cleanOptionalText(dynamic raw) {
+    if (raw == null || raw == false) return null;
+    final s = raw.toString().trim();
+    if (s.isEmpty || s.toLowerCase() == 'false' || s.toLowerCase() == 'null') {
+      return null;
+    }
+    return s;
+  }
+
+  static String? _describeParentAttachments(dynamic rawAttachments) {
+    if (rawAttachments is! List || rawAttachments.isEmpty) return null;
+    final first = rawAttachments.first;
+    if (first is Map) {
+      final att = MessageAttachment.fromJson(first.cast<String, dynamic>());
+      return describeAttachmentPreview(att);
+    }
+    return '📎 Attachment';
+  }
+
+  /// Friendly fallback quote text when replying to a media-only message.
+  static String describeAttachmentPreview(MessageAttachment att) {
+    if (att.isImage) return '📷 Photo';
+    if (att.isVideo) return '🎥 Video';
+    if (att.isAudio) return '🎤 Voice message';
+    if (att.filename.isNotEmpty) return '📎 ${att.filename}';
+    return '📎 Attachment';
+  }
+
+  /// Resolve `replyToText` and `replyToAuthor` for any message that carries a
+  /// `replyToId` (`parentMessage` / `parent_id`) by looking up its parent inside
+  /// [messages]. Ensures WhatsApp-style reply quotes render even when Odoo sends
+  /// only `parentMessage: <int>`.
+  static List<ChatMessageModel> hydrateReplyQuotes(
+    List<ChatMessageModel> messages,
+  ) {
+    if (messages.isEmpty) return messages;
+    final byId = <int, ChatMessageModel>{
+      for (final m in messages)
+        if (m.id > 0) m.id: m,
+    };
+
+    var changed = false;
+    final out = messages.map((m) {
+      final parentId = m.replyToId;
+      if (parentId == null || parentId <= 0) return m;
+      final needsText = m.replyToText == null || m.replyToText!.trim().isEmpty;
+      final needsAuthor =
+          m.replyToAuthor == null || m.replyToAuthor!.trim().isEmpty;
+      if (!needsText && !needsAuthor) return m;
+
+      final parent = byId[parentId];
+      if (parent == null) return m;
+
+      final resolvedText = needsText
+          ? (parent.isDeleted
+                ? 'This message was deleted'
+                : (parent.cleanBody.isNotEmpty
+                      ? parent.cleanBody
+                      : (parent.attachments.isNotEmpty
+                            ? describeAttachmentPreview(parent.attachments.first)
+                            : 'Message')))
+          : m.replyToText;
+      final resolvedAuthor = needsAuthor ? parent.author.name : m.replyToAuthor;
+
+      changed = true;
+      return m.copyWith(
+        replyToText: resolvedText,
+        replyToAuthor: resolvedAuthor,
+      );
+    }).toList();
+
+    return changed ? out : messages;
   }
 
   Map<String, dynamic> toJson() {

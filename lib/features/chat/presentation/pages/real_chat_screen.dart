@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
+import '../../../../core/entitlements/premium_upgrade_dialog.dart';
 import '../../../../core/network/websocket_service.dart';
 import '../../../../core/router/app_router.dart';
 import '../../../../core/storage/storage_service.dart';
@@ -22,6 +25,7 @@ import '../../domain/models/channel_model.dart';
 import '../widgets/chat_input.dart';
 import '../widgets/forward_message_sheet.dart';
 import '../widgets/message_bubble.dart';
+import '../widgets/typing_indicator_bubble.dart';
 import 'shared_media_screen.dart';
 
 class RealChatScreen extends ConsumerStatefulWidget {
@@ -46,6 +50,9 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
   ChatMessageModel? _editingMessage;
   int? _myPartnerId;
   int _previousMsgCount = 0;
+  int? _highlightedMessageId;
+  Timer? _highlightTimer;
+  final Map<int, GlobalKey> _messageKeys = {};
 
   String get _convKey =>
       ConversationsMetaState.directKey(widget.user.partnerId);
@@ -71,6 +78,13 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
           );
 
       if (!mounted) return;
+      final refreshedPartnerId = await StorageService.instance.getPartnerId();
+      if (refreshedPartnerId != null &&
+          refreshedPartnerId > 0 &&
+          refreshedPartnerId != _myPartnerId &&
+          mounted) {
+        setState(() => _myPartnerId = refreshedPartnerId);
+      }
       final chatState = ref.read(chatApiProvider);
       if (chatState.channel != null) {
         final latestId = chatState.messages.isNotEmpty
@@ -108,6 +122,7 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
 
   @override
   void dispose() {
+    _highlightTimer?.cancel();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _messageController.dispose();
@@ -150,6 +165,63 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
     }
   }
 
+  String? _replyPreviewText(ChatMessageModel? reply) {
+    if (reply == null) return null;
+    if (reply.cleanBody.isNotEmpty) return reply.cleanBody;
+    if (reply.attachments.isNotEmpty) {
+      return ChatMessageModel.describeAttachmentPreview(
+        reply.attachments.first,
+      );
+    }
+    return null;
+  }
+
+  void _scrollToRepliedMessage(
+    int targetId,
+    List<ChatMessageModel> reversedMessages,
+  ) {
+    final targetIdx = reversedMessages.indexWhere((m) => m.id == targetId);
+    if (targetIdx == -1) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Original message is older — scroll up to load it.'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      }
+      return;
+    }
+
+    final targetKey = _messageKeys[targetId];
+    if (targetKey?.currentContext != null) {
+      Scrollable.ensureVisible(
+        targetKey!.currentContext!,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOutCubic,
+        alignment: 0.5,
+      );
+    } else if (_scrollController.hasClients && reversedMessages.length > 1) {
+      final ratio = targetIdx / (reversedMessages.length - 1);
+      final targetOffset =
+          (ratio * _scrollController.position.maxScrollExtent).clamp(
+            0.0,
+            _scrollController.position.maxScrollExtent,
+          );
+      _scrollController.animateTo(
+        targetOffset,
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeOutCubic,
+      );
+    }
+
+    _highlightTimer?.cancel();
+    setState(() => _highlightedMessageId = targetId);
+    _highlightTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _highlightedMessageId = null);
+    });
+  }
+
   Future<void> _handleSendOrEdit() async {
     final text = _messageController.text.trim();
     if (text.isEmpty) return;
@@ -170,9 +242,7 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
         .read(chatApiProvider.notifier)
         .sendMessage(
           text,
-          replyToText: reply?.cleanBody.isNotEmpty == true
-              ? reply!.cleanBody
-              : reply?.attachments.firstOrNull?.filename,
+          replyToText: _replyPreviewText(reply),
           replyToAuthor: reply?.author.name,
           replyToId: reply?.id,
         );
@@ -202,7 +272,7 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
         .sendMessage(
           caption ?? '',
           attachments: [attachment],
-          replyToText: reply?.cleanBody,
+          replyToText: _replyPreviewText(reply),
           replyToAuthor: reply?.author.name,
           replyToId: reply?.id,
         );
@@ -231,6 +301,16 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
   }
 
   void _initiateCall(CallType type) {
+    final entitlement = ref.read(premiumEntitlementProvider);
+    final isVideo = type == CallType.video;
+    if (!entitlement.canMakeCall(isVideo: isVideo)) {
+      PremiumUpgradeDialog.show(
+        context,
+        featureName: isVideo ? 'Video Calling' : 'Voice Calling',
+      );
+      return;
+    }
+
     final chatState = ref.read(chatApiProvider);
     final channelId = chatState.channel?.id ?? widget.user.channelId;
     ref
@@ -523,36 +603,9 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
                 ),
 
                 if (chatState.isPartnerTyping)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 20,
-                      vertical: 6,
-                    ),
-                    alignment: Alignment.centerLeft,
-                    child: Row(
-                      children: [
-                        const SizedBox(
-                          width: 12,
-                          height: 12,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 1.6,
-                            valueColor: AlwaysStoppedAnimation<Color>(
-                              AppColors.online,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          '${chatState.typingPartnerName ?? liveUser.name} is typing...',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontStyle: FontStyle.italic,
-                            color: AppColors.online,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
+                  TypingIndicatorBubble(
+                    label:
+                        '${chatState.typingPartnerName ?? liveUser.name} is typing',
                   ),
 
                 ChatInput(
@@ -760,16 +813,20 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
         AppNavigation.safePop(context);
       },
       actions: [
-        IconButton(
-          icon: const Icon(Icons.phone_outlined, size: 22),
-          color: AppColors.primary,
+        PremiumCallIconButton(
+          icon: Icons.phone_outlined,
+          iconSize: 22,
+          activeColor: AppColors.primary,
           tooltip: 'Audio Call',
+          isEntitled: ref.watch(premiumEntitlementProvider).canMakeVoiceCall,
           onPressed: () => _initiateCall(CallType.audio),
         ),
-        IconButton(
-          icon: const Icon(Icons.videocam_outlined, size: 24),
-          color: AppColors.accentTeal,
+        PremiumCallIconButton(
+          icon: Icons.videocam_outlined,
+          iconSize: 24,
+          activeColor: AppColors.accentTeal,
           tooltip: 'Video Call',
+          isEntitled: ref.watch(premiumEntitlementProvider).canMakeVideoCall,
           onPressed: () => _initiateCall(CallType.video),
         ),
         PopupMenuButton<String>(
@@ -834,11 +891,19 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
         }
 
         final message = reversedMessages[index];
+        final effectiveOtherPartnerId =
+            (chatState.channel?.partnerId ?? 0) > 0
+                ? chatState.channel!.partnerId
+                : widget.user.partnerId;
         final isMe =
-            message.isMe ??
-            (_myPartnerId != null && _myPartnerId! > 0
-                ? message.author.id == _myPartnerId
-                : message.author.id != widget.user.partnerId);
+            ChatNotifier.resolveDirectMessageIsMe(
+              message,
+              myPartnerId: _myPartnerId,
+              otherPartnerId: effectiveOtherPartnerId > 0
+                  ? effectiveOtherPartnerId
+                  : null,
+            ) ??
+            false;
 
         final msgDate = message.parsedDate;
         bool showDateHeader = false;
@@ -904,45 +969,62 @@ class _RealChatScreenState extends ConsumerState<RealChatScreen> {
                   ),
                 ),
               ),
-            MessageBubble(
-              message: message,
-              isMe: isMe,
-              currentPartnerId: _myPartnerId,
-              onReply: () => setState(() {
-                _editingMessage = null;
-                _replyingToMessage = message;
-              }),
-              onForward: () => ForwardMessageSheet.show(context, message),
-              onEdit: () {
-                setState(() {
-                  _replyingToMessage = null;
-                  _editingMessage = message;
-                  _messageController.text = message.cleanBody;
-                });
-              },
-              onDelete: () => _confirmDelete(message.id),
-              onPin: () => ref
-                  .read(chatApiProvider.notifier)
-                  .togglePinMessage(message.id),
-              onStar: () => ref
-                  .read(chatApiProvider.notifier)
-                  .toggleStarMessage(message.id),
-              onRetry: message.isFailed
-                  ? () => ref
-                        .read(chatApiProvider.notifier)
-                        .retryFailedMessage(message.id)
-                  : null,
-              onCancelUpload:
-                  (message.uploadProgress != null &&
-                      message.uploadProgress! < 1.0 &&
-                      message.id < 0)
-                  ? () => ref
-                        .read(chatApiProvider.notifier)
-                        .cancelUpload(message.id)
-                  : null,
-              onReact: (emoji) => ref
-                  .read(chatApiProvider.notifier)
-                  .toggleReaction(message.id, emoji),
+            AnimatedContainer(
+              key: _messageKeys.putIfAbsent(message.id, () => GlobalKey()),
+              duration: const Duration(milliseconds: 300),
+              decoration: BoxDecoration(
+                color: _highlightedMessageId == message.id
+                    ? AppColors.primary.withValues(alpha: 0.14)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: MessageBubble(
+                message: message,
+                isMe: isMe,
+                currentPartnerId: _myPartnerId,
+                onTapReplyQuote:
+                    (message.replyToId != null && message.replyToId! > 0)
+                    ? () => _scrollToRepliedMessage(
+                        message.replyToId!,
+                        reversedMessages,
+                      )
+                    : null,
+                onReply: () => setState(() {
+                  _editingMessage = null;
+                  _replyingToMessage = message;
+                }),
+                onForward: () => ForwardMessageSheet.show(context, message),
+                onEdit: () {
+                  setState(() {
+                    _replyingToMessage = null;
+                    _editingMessage = message;
+                    _messageController.text = message.cleanBody;
+                  });
+                },
+                onDelete: () => _confirmDelete(message.id),
+                onPin: () => ref
+                    .read(chatApiProvider.notifier)
+                    .togglePinMessage(message.id),
+                onStar: () => ref
+                    .read(chatApiProvider.notifier)
+                    .toggleStarMessage(message.id),
+                onRetry: message.isFailed
+                    ? () => ref
+                          .read(chatApiProvider.notifier)
+                          .retryFailedMessage(message.id)
+                    : null,
+                onCancelUpload:
+                    (message.uploadProgress != null &&
+                        message.uploadProgress! < 1.0 &&
+                        message.id < 0)
+                    ? () => ref
+                          .read(chatApiProvider.notifier)
+                          .cancelUpload(message.id)
+                    : null,
+                onReact: (emoji) => ref
+                    .read(chatApiProvider.notifier)
+                    .toggleReaction(message.id, emoji),
+              ),
             ),
           ],
         );

@@ -29,6 +29,17 @@ class StorageService {
     await _hydrateSecureCache();
   }
 
+  /// Force-reload SharedPreferences & Keychain/Keystore cache inside a
+  /// background isolate (e.g. notification Quick Reply ActionBroadcastReceiver)
+  /// so edits made in the main UI isolate are immediately visible.
+  static Future<void> reloadForBackgroundIsolate() async {
+    try {
+      _preferences ??= await SharedPreferences.getInstance();
+      await _preferences?.reload();
+    } catch (_) {}
+    await _hydrateSecureCache();
+  }
+
   /// One-time migration: move any legacy plaintext secrets out of
   /// SharedPreferences into encrypted Keychain/Keystore and delete them.
   static Future<void> _migrateLegacyPlaintextSecrets() async {
@@ -281,6 +292,14 @@ class StorageService {
       (await _ensurePrefs())?.getString(_userEmailKey);
   Future<int?> getPartnerId() async =>
       (await _ensurePrefs())?.getInt(_partnerIdKey);
+
+  /// Persist the logged-in user's Odoo `res.partner` ID without disturbing
+  /// other stored profile fields.
+  Future<bool> savePartnerId(int partnerId) async {
+    if (partnerId <= 0) return false;
+    final prefs = await _ensurePrefs();
+    return await prefs?.setInt(_partnerIdKey, partnerId) ?? false;
+  }
   Future<String?> getUserAvatar() async =>
       (await _ensurePrefs())?.getString(_userAvatarKey);
   Future<String?> getExpiryTime() async =>

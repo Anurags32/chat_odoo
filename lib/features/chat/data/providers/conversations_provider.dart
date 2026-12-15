@@ -5,7 +5,10 @@ import '../../../../core/network/odoo_bus_service.dart';
 import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../../auth/data/providers/auth_api_provider.dart';
+import '../../../auth/data/services/auth_api_service.dart';
 import '../../../groups/data/providers/group_api_provider.dart';
+import '../../domain/models/channel_model.dart';
+import '../repositories/reaction_repository.dart';
 import '../services/chat_api_service.dart';
 import '../services/odoo_discuss_service.dart';
 
@@ -49,6 +52,7 @@ class ConversationsMetaState {
   final Map<String, int> unreadCounts; // key -> count
   final Map<String, ConversationSummary> summaries; // key -> summary
   final Map<int, String> typingByChannel; // channelId -> typer display name
+  final Map<int, String> typingByPartner; // partnerId -> typer display name
   final int? activeChannelId;
 
   const ConversationsMetaState({
@@ -58,6 +62,7 @@ class ConversationsMetaState {
     this.unreadCounts = const {},
     this.summaries = const {},
     this.typingByChannel = const {},
+    this.typingByPartner = const {},
     this.activeChannelId,
   });
 
@@ -74,6 +79,7 @@ class ConversationsMetaState {
     Map<String, int>? unreadCounts,
     Map<String, ConversationSummary>? summaries,
     Map<int, String>? typingByChannel,
+    Map<int, String>? typingByPartner,
     int? activeChannelId,
     bool clearActiveChannel = false,
   }) {
@@ -84,6 +90,7 @@ class ConversationsMetaState {
       unreadCounts: unreadCounts ?? this.unreadCounts,
       summaries: summaries ?? this.summaries,
       typingByChannel: typingByChannel ?? this.typingByChannel,
+      typingByPartner: typingByPartner ?? this.typingByPartner,
       activeChannelId: clearActiveChannel
           ? null
           : (activeChannelId ?? this.activeChannelId),
@@ -100,6 +107,7 @@ class ConversationsMetaNotifier extends StateNotifier<ConversationsMetaState> {
 
   StreamSubscription<OdooBusMessageEvent>? _msgSub;
   StreamSubscription<OdooTypingEvent>? _typingSub;
+  StreamSubscription<OdooReactionEvent>? _reactionSub;
   StreamSubscription<OdooPresenceEvent>? _presenceSub;
   StreamSubscription<void>? _reconnectSub;
   final Map<int, Timer> _typingTimers = {};
@@ -123,21 +131,65 @@ class ConversationsMetaNotifier extends StateNotifier<ConversationsMetaState> {
 
     final summaries = <String, ConversationSummary>{};
     rawSummaries.forEach((k, v) {
-      summaries[k] = ConversationSummary.fromJson(v);
+      if (k != 'dm_0') {
+        summaries[k] = ConversationSummary.fromJson(v);
+      }
     });
+
+    final myPartnerId = await _storage.getPartnerId();
+    final sanitizedUnread = Map<String, int>.from(unread)
+      ..remove('dm_0');
+    if (myPartnerId != null && myPartnerId > 0) {
+      final myKey = ConversationsMetaState.directKey(myPartnerId);
+      sanitizedUnread.remove(myKey);
+      summaries.remove(myKey);
+    }
 
     if (mounted) {
       state = state.copyWith(
         pinnedKeys: pinned,
         mutedKeys: muted,
         archivedKeys: archived,
-        unreadCounts: unread,
+        unreadCounts: sanitizedUnread,
         summaries: summaries,
       );
     }
 
+    if (sanitizedUnread.length != unread.length) {
+      unawaited(_storage.saveUnreadCounts(sanitizedUnread));
+    }
+    if (summaries.length != rawSummaries.length) {
+      unawaited(_persistSummaries(summaries));
+    }
+
     _subscribeBus();
+    unawaited(_hydrateMissingIdentity());
     unawaited(flushPendingOfflineReplies());
+  }
+
+  Future<void> _hydrateMissingIdentity() async {
+    final existing = await _storage.getPartnerId();
+    if (existing != null && existing > 0) return;
+
+    // Try standard Odoo session info endpoint first
+    final discovered = await AuthApiService().hydratePartnerIdIfMissing();
+    if (discovered != null && discovered > 0 && mounted) {
+      final myKey = ConversationsMetaState.directKey(discovered);
+      if (state.unreadCounts.containsKey(myKey) ||
+          state.summaries.containsKey(myKey)) {
+        final nextUnread = Map<String, int>.from(state.unreadCounts)
+          ..remove(myKey);
+        final nextSummaries =
+            Map<String, ConversationSummary>.from(state.summaries)
+              ..remove(myKey);
+        state = state.copyWith(
+          unreadCounts: nextUnread,
+          summaries: nextSummaries,
+        );
+        unawaited(_storage.saveUnreadCounts(nextUnread));
+        unawaited(_persistSummaries(nextSummaries));
+      }
+    }
   }
 
   void _subscribeBus() {
@@ -148,6 +200,9 @@ class ConversationsMetaNotifier extends StateNotifier<ConversationsMetaState> {
 
     _typingSub?.cancel();
     _typingSub = bus.typingEvents.listen(_handleTypingEvent);
+
+    _reactionSub?.cancel();
+    _reactionSub = bus.reactionEvents.listen(_handleBackgroundReactionEvent);
 
     _presenceSub?.cancel();
     _presenceSub = bus.presenceEvents.listen((event) {
@@ -168,8 +223,8 @@ class ConversationsMetaNotifier extends StateNotifier<ConversationsMetaState> {
   Future<void> _handleIncomingBusMessage(OdooBusMessageEvent event) async {
     if (!mounted) return;
 
-    final myPartnerId = await _storage.getPartnerId();
-    final isFromMe =
+    var myPartnerId = await _storage.getPartnerId();
+    var isFromMe =
         event.message.isMe == true ||
         (myPartnerId != null &&
             myPartnerId > 0 &&
@@ -206,14 +261,35 @@ class ConversationsMetaNotifier extends StateNotifier<ConversationsMetaState> {
           );
     } else {
       final users = _ref.read(usersApiProvider).users;
-      final matchingUserIdx = users.indexWhere(
-        (u) =>
-            u.channelId == event.channelId ||
-            (!isFromMe && u.partnerId == event.message.author.id),
+      // Match by channelId FIRST so both sent & received messages map to the
+      // other participant's conversation key instead of our own partnerId.
+      var matchingUserIdx = users.indexWhere(
+        (u) => u.channelId != null && u.channelId == event.channelId,
       );
+      if (matchingUserIdx == -1 && !isFromMe && event.message.author.id > 0) {
+        matchingUserIdx = users.indexWhere(
+          (u) => u.partnerId == event.message.author.id,
+        );
+      }
+
+      if (matchingUserIdx != -1 &&
+          event.message.author.id > 0 &&
+          event.message.author.id != users[matchingUserIdx].partnerId) {
+        isFromMe = true;
+        if (myPartnerId == null || myPartnerId <= 0) {
+          myPartnerId = event.message.author.id;
+          unawaited(_storage.savePartnerId(myPartnerId));
+        }
+      }
+
       final targetPartnerId = matchingUserIdx != -1
           ? users[matchingUserIdx].partnerId
-          : event.message.author.id;
+          : (isFromMe ? 0 : event.message.author.id);
+      if (targetPartnerId <= 0 ||
+          (myPartnerId != null && targetPartnerId == myPartnerId)) {
+        return; // Never create bogus `dm_0` or self-conversation summaries
+      }
+
       convKey = ConversationsMetaState.directKey(targetPartnerId);
 
       final currentUnread = state.unreadCounts[convKey] ?? 0;
@@ -251,6 +327,8 @@ class ConversationsMetaNotifier extends StateNotifier<ConversationsMetaState> {
     // Clear typing indicator once message arrives
     final updatedTyping = Map<int, String>.from(state.typingByChannel);
     updatedTyping.remove(event.channelId);
+    final updatedPartnerTyping = Map<int, String>.from(state.typingByPartner);
+    updatedPartnerTyping.remove(event.message.author.id);
 
     // Unarchive conversation automatically if a new incoming message arrives
     final updatedArchived = Set<String>.from(state.archivedKeys);
@@ -262,6 +340,7 @@ class ConversationsMetaNotifier extends StateNotifier<ConversationsMetaState> {
       summaries: updatedSummaries,
       unreadCounts: updatedUnread,
       typingByChannel: updatedTyping,
+      typingByPartner: updatedPartnerTyping,
       archivedKeys: updatedArchived,
     );
 
@@ -278,20 +357,162 @@ class ConversationsMetaNotifier extends StateNotifier<ConversationsMetaState> {
     if (myPartnerId != null && event.partnerId == myPartnerId) return;
 
     final updated = Map<int, String>.from(state.typingByChannel);
+    final updatedPartners = Map<int, String>.from(state.typingByPartner);
     _typingTimers[event.channelId]?.cancel();
 
     if (event.isTyping) {
       updated[event.channelId] = event.partnerName;
-      _typingTimers[event.channelId] = Timer(const Duration(seconds: 5), () {
+      if (event.partnerId > 0) {
+        updatedPartners[event.partnerId] = event.partnerName;
+      }
+      _typingTimers[event.channelId] = Timer(const Duration(seconds: 8), () {
         if (!mounted) return;
         final cleared = Map<int, String>.from(state.typingByChannel);
         cleared.remove(event.channelId);
-        state = state.copyWith(typingByChannel: cleared);
+        final clearedPartners = Map<int, String>.from(state.typingByPartner);
+        if (event.partnerId > 0) {
+          clearedPartners.remove(event.partnerId);
+        }
+        state = state.copyWith(
+          typingByChannel: cleared,
+          typingByPartner: clearedPartners,
+        );
       });
     } else {
       updated.remove(event.channelId);
+      if (event.partnerId > 0) {
+        updatedPartners.remove(event.partnerId);
+      }
     }
-    state = state.copyWith(typingByChannel: updated);
+    state = state.copyWith(
+      typingByChannel: updated,
+      typingByPartner: updatedPartners,
+    );
+  }
+
+  /// Keep cached conversation messages synchronized when WebSocket reaction
+  /// events arrive for chats that are NOT currently open on screen, so
+  /// reopening the conversation displays the latest reactions immediately.
+  Future<void> _handleBackgroundReactionEvent(OdooReactionEvent event) async {
+    if (!mounted) return;
+    // Active chat screen's notifier already updates state & cache directly
+    if (event.channelId != null &&
+        event.channelId! > 0 &&
+        state.activeChannelId == event.channelId) {
+      return;
+    }
+
+    // 1. Check matching group cache first
+    if (event.channelId != null && event.channelId! > 0) {
+      final groups = _ref.read(groupApiProvider).groups;
+      final isGroup = groups.any((g) => g.channelId == event.channelId);
+      if (isGroup) {
+        await _patchCachedGroupReaction(event.channelId!, event);
+        return;
+      }
+
+      // 2. Resolve direct contact partnerId for this channelId
+      final users = _ref.read(usersApiProvider).users;
+      int? targetPartnerId;
+      for (final u in users) {
+        if (u.channelId == event.channelId) {
+          targetPartnerId = u.partnerId;
+          break;
+        }
+      }
+      if (targetPartnerId == null) {
+        final contacts = await _storage.getCachedContacts();
+        if (contacts != null) {
+          for (final item in contacts) {
+            if (item is Map) {
+              final cCh = int.tryParse(item['channel_id']?.toString() ?? '');
+              final cPid = int.tryParse(item['partner_id']?.toString() ?? '');
+              if (cCh == event.channelId && cPid != null && cPid > 0) {
+                targetPartnerId = cPid;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (targetPartnerId != null && targetPartnerId > 0) {
+        await _patchCachedDirectReaction(targetPartnerId, event);
+        return;
+      }
+    }
+
+    // 3. Fallback when channel_id was omitted: scan cached contacts & groups
+    final contacts = await _storage.getCachedContacts();
+    if (contacts != null) {
+      for (final item in contacts) {
+        if (item is Map) {
+          final pid = int.tryParse(item['partner_id']?.toString() ?? '');
+          if (pid != null && pid > 0) {
+            final patched = await _patchCachedDirectReaction(pid, event);
+            if (patched) return;
+          }
+        }
+      }
+    }
+    final groups = _ref.read(groupApiProvider).groups;
+    for (final g in groups) {
+      final patched = await _patchCachedGroupReaction(g.channelId, event);
+      if (patched) return;
+    }
+  }
+
+  Future<bool> _patchCachedDirectReaction(
+    int partnerId,
+    OdooReactionEvent event,
+  ) async {
+    final cached = await _storage.getCachedMessages(partnerId);
+    if (cached == null || cached.isEmpty) return false;
+    var matched = false;
+    final updated = cached.map((raw) {
+      if (raw is! Map) return raw;
+      final map = raw.cast<String, dynamic>();
+      final id = map['id'] is int
+          ? map['id'] as int
+          : int.tryParse(map['id']?.toString() ?? '0') ?? 0;
+      if (id != event.messageId) return raw;
+      matched = true;
+      final msg = ChatMessageModel.fromJson(map);
+      return ReactionRepository.applyRealtimeReactionEvent(
+        message: msg,
+        event: event,
+      ).toJson();
+    }).toList();
+    if (matched) {
+      await _storage.cacheMessages(partnerId, updated);
+    }
+    return matched;
+  }
+
+  Future<bool> _patchCachedGroupReaction(
+    int channelId,
+    OdooReactionEvent event,
+  ) async {
+    final cached = await _storage.getCachedGroupMessages(channelId);
+    if (cached == null || cached.isEmpty) return false;
+    var matched = false;
+    final updated = cached.map((raw) {
+      if (raw is! Map) return raw;
+      final map = raw.cast<String, dynamic>();
+      final id = map['id'] is int
+          ? map['id'] as int
+          : int.tryParse(map['id']?.toString() ?? '0') ?? 0;
+      if (id != event.messageId) return raw;
+      matched = true;
+      final msg = ChatMessageModel.fromJson(map);
+      return ReactionRepository.applyRealtimeReactionEvent(
+        message: msg,
+        event: event,
+      ).toJson();
+    }).toList();
+    if (matched) {
+      await _storage.cacheGroupMessages(channelId, updated);
+    }
+    return matched;
   }
 
   String _attachmentPreviewLabel(String filename) {
@@ -477,6 +698,7 @@ class ConversationsMetaNotifier extends StateNotifier<ConversationsMetaState> {
   void dispose() {
     _msgSub?.cancel();
     _typingSub?.cancel();
+    _reactionSub?.cancel();
     _presenceSub?.cancel();
     _reconnectSub?.cancel();
     for (final timer in _typingTimers.values) {

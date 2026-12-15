@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
+import '../../../../core/entitlements/premium_upgrade_dialog.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/utils/date_time_utils.dart';
 import '../../../../core/widgets/empty_state_widget.dart';
@@ -38,6 +40,16 @@ class _ContactsTabState extends ConsumerState<ContactsTab> {
   }
 
   void _initiateCall(ApiUserModel user, CallType type) {
+    final entitlement = ref.read(premiumEntitlementProvider);
+    final isVideo = type == CallType.video;
+    if (!entitlement.canMakeCall(isVideo: isVideo)) {
+      PremiumUpgradeDialog.show(
+        context,
+        featureName: isVideo ? 'Video Calling' : 'Voice Calling',
+      );
+      return;
+    }
+
     ref
         .read(callManagerProvider.notifier)
         .startCall(
@@ -130,22 +142,30 @@ class _ContactsTabState extends ConsumerState<ContactsTab> {
                       ),
                     ),
                     const SizedBox(width: 10),
-                    IconButton.filledTonal(
+                    PremiumCallIconButton(
+                      icon: Icons.phone_rounded,
+                      activeColor: AppColors.primary,
+                      tooltip: 'Audio Call',
+                      isEntitled: ref
+                          .read(premiumEntitlementProvider)
+                          .canMakeVoiceCall,
                       onPressed: () {
                         Navigator.pop(ctx);
                         _initiateCall(user, CallType.audio);
                       },
-                      icon: const Icon(Icons.phone_rounded),
-                      tooltip: 'Audio Call',
                     ),
-                    const SizedBox(width: 6),
-                    IconButton.filledTonal(
+                    const SizedBox(width: 4),
+                    PremiumCallIconButton(
+                      icon: Icons.videocam_rounded,
+                      activeColor: AppColors.accentTeal,
+                      tooltip: 'Video Call',
+                      isEntitled: ref
+                          .read(premiumEntitlementProvider)
+                          .canMakeVideoCall,
                       onPressed: () {
                         Navigator.pop(ctx);
                         _initiateCall(user, CallType.video);
                       },
-                      icon: const Icon(Icons.videocam_rounded),
-                      tooltip: 'Video Call',
                     ),
                   ],
                 ),
@@ -402,16 +422,24 @@ class _ContactsTabState extends ConsumerState<ContactsTab> {
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    IconButton(
-                      icon: const Icon(Icons.phone_outlined, size: 20),
-                      color: AppColors.primary,
+                    PremiumCallIconButton(
+                      icon: Icons.phone_outlined,
+                      iconSize: 20,
+                      activeColor: AppColors.primary,
                       tooltip: 'Audio Call',
+                      isEntitled: ref
+                          .watch(premiumEntitlementProvider)
+                          .canMakeVoiceCall,
                       onPressed: () => _initiateCall(user, CallType.audio),
                     ),
-                    IconButton(
-                      icon: const Icon(Icons.videocam_outlined, size: 22),
-                      color: AppColors.accentTeal,
+                    PremiumCallIconButton(
+                      icon: Icons.videocam_outlined,
+                      iconSize: 22,
+                      activeColor: AppColors.accentTeal,
                       tooltip: 'Video Call',
+                      isEntitled: ref
+                          .watch(premiumEntitlementProvider)
+                          .canMakeVideoCall,
                       onPressed: () => _initiateCall(user, CallType.video),
                     ),
                   ],

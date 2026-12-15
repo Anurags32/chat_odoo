@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
+import '../../../../core/entitlements/premium_upgrade_dialog.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/widgets/reusable_app_bars.dart';
 import '../../data/models/call_model.dart';
@@ -103,12 +105,23 @@ class CallHistoryScreen extends ConsumerWidget {
                     ],
                   ],
                 ),
-                trailing: IconButton(
-                  icon: Icon(
-                    isVideo ? Icons.videocam_outlined : Icons.phone_outlined,
-                    color: AppColors.purple1,
-                  ),
+                trailing: PremiumCallIconButton(
+                  icon: isVideo ? Icons.videocam_outlined : Icons.phone_outlined,
+                  activeColor: AppColors.purple1,
+                  tooltip: 'Call Back',
+                  isEntitled: ref
+                      .watch(premiumEntitlementProvider)
+                      .canMakeCall(isVideo: isVideo),
                   onPressed: () async {
+                    final entitlement = ref.read(premiumEntitlementProvider);
+                    if (!entitlement.canMakeCall(isVideo: isVideo)) {
+                      await PremiumUpgradeDialog.show(
+                        context,
+                        featureName:
+                            isVideo ? 'Video Calling' : 'Voice Calling',
+                      );
+                      return;
+                    }
                     final success = await callManager.startCall(
                       calleePartnerId: call.callee.partnerId,
                       callType: call.callType,

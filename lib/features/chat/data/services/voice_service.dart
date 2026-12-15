@@ -8,6 +8,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:record/record.dart';
 import '../../domain/models/channel_model.dart';
 import 'attachment_service.dart';
+import 'mp3_audio_converter.dart';
 
 enum VoicePermissionResult { granted, denied, permanentlyDenied }
 
@@ -217,6 +218,8 @@ class VoiceService {
   }
 
   /// Start recording a voice message (stops any active playback first).
+  /// Records uncompressed PCM16 WAV at 44.1 kHz mono so [stopRecordingForPreview]
+  /// encodes it cleanly into a genuine MPEG-1 Layer III `.mp3` (`audio/mpeg`).
   Future<VoicePermissionResult> startRecording() async {
     try {
       final perm = await requestPermissionDetailed();
@@ -226,12 +229,12 @@ class VoiceService {
 
       final tempDir = await getTemporaryDirectory();
       _currentRecordingPath =
-          '${tempDir.path}/voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+          '${tempDir.path}/voice_raw_${DateTime.now().millisecondsSinceEpoch}.wav';
 
       const config = RecordConfig(
-        encoder: AudioEncoder.aacLc,
-        bitRate: 128000,
-        sampleRate: 44100,
+        encoder: AudioEncoder.wav,
+        sampleRate: Mp3AudioConverter.defaultSampleRate,
+        numChannels: 1,
       );
 
       await _audioRecorder.start(config, path: _currentRecordingPath!);
@@ -255,7 +258,11 @@ class VoiceService {
     }
   }
 
-  /// Stop recording and return a [RecordedVoiceClip] suitable for previewing before sending.
+  /// Stop recording, encode the captured WAV into genuine MPEG-1 Layer III MP3
+  /// (`audio/mpeg`, `.mp3`) in a background isolate, and return a [RecordedVoiceClip].
+  ///
+  /// Throws [Mp3ConversionException] if MP3 encoding fails (never renames a
+  /// non-MP3 container to `.mp3`).
   Future<RecordedVoiceClip?> stopRecordingForPreview() async {
     if (!_isRecording) return null;
     try {
@@ -264,35 +271,56 @@ class VoiceService {
       _isRecording = false;
 
       if (path == null) return null;
-      final file = File(path);
-      if (!await file.exists()) return null;
-
-      final bytes = await file.readAsBytes();
-      if (bytes.isEmpty) return null;
+      final rawFile = File(path);
+      if (!await rawFile.exists()) return null;
 
       final duration = _recordingStartTime != null
           ? DateTime.now().difference(_recordingStartTime!)
           : Duration.zero;
 
       if (duration.inMilliseconds < 800) {
-        await file.delete();
+        try {
+          await rawFile.delete();
+        } catch (_) {}
         return null;
       }
 
-      final filename = 'voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+      final tempDir = await getTemporaryDirectory();
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final mp3Filename = 'voice_$ts.mp3';
+      final mp3Path = '${tempDir.path}/$mp3Filename';
+
+      final converted = await Mp3AudioConverter.convertWavFileToMp3File(
+        wavPath: path,
+        mp3Path: mp3Path,
+        bitrateKbps: Mp3AudioConverter.defaultVoiceBitrateKbps,
+      );
+
+      if (kDebugMode) {
+        debugPrint(
+          '[VoiceService] Encoded genuine MP3: $mp3Filename '
+          '(${converted.mp3Bytes.length} bytes, ${converted.frameCount} MPEG-1 Layer III frames, '
+          '${converted.sampleRate} Hz @ ${converted.bitrateKbps} kbps)',
+        );
+      }
+
       final attachment = MessageAttachment(
-        filename: filename,
-        mimetype: 'audio/m4a',
-        data: base64Encode(bytes),
-        localPath: path,
-        fileSize: bytes.length,
+        filename: mp3Filename,
+        mimetype: Mp3AudioConverter.mp3MimeType,
+        data: base64Encode(converted.mp3Bytes),
+        localPath: mp3Path,
+        durationSeconds: duration.inSeconds,
+        fileSize: converted.mp3Bytes.length,
       );
 
       return RecordedVoiceClip(
-        filePath: path,
+        filePath: mp3Path,
         duration: duration,
         attachment: attachment,
       );
+    } on Mp3ConversionException {
+      _isRecording = false;
+      rethrow;
     } catch (e) {
       if (kDebugMode) debugPrint('[VoiceService] stopRecording error: $e');
       _isRecording = false;

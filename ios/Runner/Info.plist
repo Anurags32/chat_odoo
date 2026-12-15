@@ -28,6 +28,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>This app requires camera access to capture photos, videos, and join WebRTC video calls.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Authenticate with Face ID or device passcode to unlock your private chats and media.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>This app requires microphone access to record voice messages and join WebRTC audio and video calls.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

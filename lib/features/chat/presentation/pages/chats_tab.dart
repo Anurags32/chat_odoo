@@ -399,9 +399,10 @@ class _ChatsTabState extends ConsumerState<ChatsTab> {
           isPinned: meta.pinnedKeys.contains(key),
           isMuted: meta.mutedKeys.contains(key),
           isArchived: meta.archivedKeys.contains(key),
-          typingName: effectiveChannelId != null
-              ? meta.typingByChannel[effectiveChannelId]
-              : null,
+          typingName: (effectiveChannelId != null
+                  ? meta.typingByChannel[effectiveChannelId]
+                  : null) ??
+              meta.typingByPartner[u.partnerId],
           channelId: effectiveChannelId,
         ),
       );

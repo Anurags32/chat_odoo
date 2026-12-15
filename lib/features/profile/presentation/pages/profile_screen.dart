@@ -1,9 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
+import '../../../../core/entitlements/premium_upgrade_dialog.dart';
 import '../../../../core/network/api_constants.dart';
 import '../../../../core/network/odoo_bus_service.dart';
 import '../../../../core/router/app_router.dart';
+import '../../../../core/security/app_lock_provider.dart';
+import '../../../../core/security/app_lock_service.dart';
 import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../../../core/theme/app_colors.dart';
@@ -99,10 +103,158 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     );
   }
 
+  Future<void> _showLockTimeoutPicker(int currentSeconds) async {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: isDark ? AppColors.darkSurface : AppColors.lightSurface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Auto-Lock Timeout',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              ...AppLockService.supportedTimeouts.map((secs) {
+                final selected = secs == currentSeconds;
+                return ListTile(
+                  leading: Icon(
+                    selected
+                        ? Icons.radio_button_checked_rounded
+                        : Icons.radio_button_off_rounded,
+                    color: selected ? AppColors.primary : AppColors.grey,
+                  ),
+                  title: Text(AppLockService.formatTimeoutLabel(secs)),
+                  onTap: () async {
+                    Navigator.of(ctx).pop();
+                    await ref
+                        .read(appLockProvider.notifier)
+                        .setLockTimeoutSeconds(secs);
+                  },
+                );
+              }),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showSetPinDialog(bool hasPin) async {
+    final controller = TextEditingController();
+    final confirmController = TextEditingController();
+    String? err;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor:
+              isDark ? AppColors.darkSurface : AppColors.lightSurface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: Text(hasPin ? 'Change App PIN' : 'Set App Lock PIN'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: controller,
+                keyboardType: TextInputType.number,
+                obscureText: true,
+                maxLength: 4,
+                decoration: const InputDecoration(
+                  labelText: 'Enter 4-digit PIN',
+                  counterText: '',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: confirmController,
+                keyboardType: TextInputType.number,
+                obscureText: true,
+                maxLength: 4,
+                decoration: const InputDecoration(
+                  labelText: 'Confirm 4-digit PIN',
+                  counterText: '',
+                ),
+              ),
+              if (err != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  err!,
+                  style: const TextStyle(color: AppColors.error, fontSize: 12),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            if (hasPin)
+              TextButton(
+                onPressed: () async {
+                  Navigator.of(ctx).pop();
+                  await ref.read(appLockProvider.notifier).removeCustomPin();
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Custom App PIN removed')),
+                    );
+                  }
+                },
+                child: const Text(
+                  'Remove',
+                  style: TextStyle(color: AppColors.error),
+                ),
+              ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final p1 = controller.text.trim();
+                final p2 = confirmController.text.trim();
+                if (!RegExp(r'^\d{4}$').hasMatch(p1)) {
+                  setDialogState(() => err = 'PIN must be exactly 4 digits.');
+                  return;
+                }
+                if (p1 != p2) {
+                  setDialogState(() => err = 'PINs do not match.');
+                  return;
+                }
+                final ok = await ref
+                    .read(appLockProvider.notifier)
+                    .updateCustomPin(p1);
+                if (ctx.mounted) Navigator.of(ctx).pop();
+                if (ok && mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('App Lock PIN saved securely')),
+                  );
+                }
+              },
+              child: const Text('Save PIN'),
+            ),
+          ],
+        ),
+      ),
+    );
+    controller.dispose();
+    confirmController.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final themeMode = ref.watch(themeModeProvider);
+    final lockState = ref.watch(appLockProvider);
+    final entitlement = ref.watch(premiumEntitlementProvider);
     final userName = _userData?['user_name'] as String? ?? 'User';
     final userId = _userData?['user_id']?.toString() ?? 'N/A';
     final partnerId = _userData?['partner_id']?.toString();
@@ -446,8 +598,8 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                 ),
                 const SizedBox(height: 20),
 
-                // Security & App Card
-                _buildSectionHeader('SECURITY & APPLICATION', isDark),
+                // Security & App Lock Card
+                _buildSectionHeader('SECURITY & APP LOCK', isDark),
                 const SizedBox(height: 10),
                 Container(
                   padding: const EdgeInsets.all(18),
@@ -464,12 +616,210 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                   ),
                   child: Column(
                     children: [
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        secondary: Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: AppColors.primary.withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Icon(
+                            Icons.lock_outline_rounded,
+                            size: 18,
+                            color: AppColors.primary,
+                          ),
+                        ),
+                        title: const Text(
+                          'App Lock on Screen Lock / Switch',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        subtitle: Text(
+                          lockState.isEnabled
+                              ? 'Requires authentication when returning to chats'
+                              : 'Disabled — chats open directly after unlock',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppColors.grey,
+                          ),
+                        ),
+                        value: lockState.isEnabled,
+                        onChanged: (val) =>
+                            ref.read(appLockProvider.notifier).setEnabled(val),
+                      ),
+                      if (lockState.isEnabled) ...[
+                        const Divider(height: 18),
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: AppColors.primary.withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Icon(
+                              Icons.timer_outlined,
+                              size: 18,
+                              color: AppColors.primary,
+                            ),
+                          ),
+                          title: const Text(
+                            'Auto-Lock Timeout',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          subtitle: Text(
+                            AppLockService.formatTimeoutLabel(
+                              lockState.lockTimeoutSeconds,
+                            ),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppColors.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => _showLockTimeoutPicker(
+                            lockState.lockTimeoutSeconds,
+                          ),
+                        ),
+                        const Divider(height: 18),
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: AppColors.primary.withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Icon(
+                              Icons.dialpad_rounded,
+                              size: 18,
+                              color: AppColors.primary,
+                            ),
+                          ),
+                          title: Text(
+                            lockState.hasCustomPin
+                                ? 'Change Fallback App PIN'
+                                : 'Set Fallback App PIN',
+                            style: const TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          subtitle: Text(
+                            lockState.hasCustomPin
+                                ? '4-digit encrypted PIN configured'
+                                : 'Optional backup PIN if biometrics unavailable',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppColors.grey,
+                            ),
+                          ),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => _showSetPinDialog(lockState.hasCustomPin),
+                        ),
+                        const Divider(height: 18),
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: AppColors.accentOrange.withValues(
+                                alpha: 0.12,
+                              ),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Icon(
+                              Icons.phonelink_lock_rounded,
+                              size: 18,
+                              color: AppColors.accentOrange,
+                            ),
+                          ),
+                          title: const Text(
+                            'Lock App Now',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          subtitle: const Text(
+                            'Test app lock immediately (preserves Odoo session)',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: AppColors.grey,
+                            ),
+                          ),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () =>
+                              ref.read(appLockProvider.notifier).lockNow(),
+                        ),
+                      ],
+                      const Divider(height: 22),
                       _buildInfoRow(
                         icon: Icons.verified_user_outlined,
                         title: 'Session Token & Cookie Storage',
                         value: 'Encrypted Keychain / Keystore Only',
                         isDark: isDark,
                         color: AppColors.success,
+                      ),
+                      const Divider(height: 22),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF59E0B).withValues(
+                              alpha: 0.14,
+                            ),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Icon(
+                            Icons.workspace_premium_rounded,
+                            size: 18,
+                            color: Color(0xFFD97706),
+                          ),
+                        ),
+                        title: Text(
+                          entitlement.planName,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        subtitle: Text(
+                          entitlement.isPremiumUser
+                              ? 'Voice & Video Calling Unlocked'
+                              : 'Voice & Video Calling requires Premium',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppColors.grey,
+                          ),
+                        ),
+                        trailing: entitlement.isPremiumUser
+                            ? const Icon(
+                                Icons.check_circle_rounded,
+                                color: AppColors.success,
+                              )
+                            : const Text(
+                                'Upgrade',
+                                style: TextStyle(
+                                  color: Color(0xFFD97706),
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13,
+                                ),
+                              ),
+                        onTap: entitlement.isPremiumUser
+                            ? null
+                            : () => PremiumUpgradeDialog.show(
+                                context,
+                                featureName: 'Voice & Video Calling',
+                              ),
                       ),
                       const Divider(height: 22),
                       _buildInfoRow(

@@ -421,10 +421,12 @@ class MessageBubble extends StatelessWidget {
                           const SizedBox(height: 4),
                         ],
 
-                        // Reply Quote Box
+                        // Reply Quote Box (renders whenever reply text OR parent reply ID exists)
                         if (!message.isDeleted &&
-                            message.replyToText != null &&
-                            message.replyToText!.isNotEmpty) ...[
+                            ((message.replyToText != null &&
+                                    message.replyToText!.isNotEmpty) ||
+                                (message.replyToId != null &&
+                                    message.replyToId! > 0))) ...[
                           GestureDetector(
                             onTap: onTapReplyQuote,
                             child: Container(
@@ -451,7 +453,8 @@ class MessageBubble extends StatelessWidget {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  if (message.replyToAuthor != null)
+                                  if (message.replyToAuthor != null &&
+                                      message.replyToAuthor!.isNotEmpty)
                                     Text(
                                       message.replyToAuthor!,
                                       style: TextStyle(
@@ -463,7 +466,10 @@ class MessageBubble extends StatelessWidget {
                                       ),
                                     ),
                                   Text(
-                                    message.replyToText!,
+                                    (message.replyToText != null &&
+                                            message.replyToText!.isNotEmpty)
+                                        ? message.replyToText!
+                                        : 'Replied to a message',
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: isMe

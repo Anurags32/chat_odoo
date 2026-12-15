@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import '../entitlements/premium_entitlement.dart';
 import '../../features/splash/presentation/pages/splash_screen.dart';
 import '../../features/onboarding/presentation/pages/onboarding_screen.dart';
 import '../../features/auth/presentation/pages/login_screen.dart';
@@ -118,6 +119,10 @@ class AppRouter {
             user = state.extra as ApiUserModel;
           } else if (state.extra is Map<String, dynamic>) {
             final map = state.extra as Map<String, dynamic>;
+            final rawPartner =
+                map['partner_id'] ?? map['partnerId'] ?? map['sender_id'];
+            final rawChannel =
+                map['channel_id'] ?? map['channelId'] ?? map['res_id'];
             user = ApiUserModel(
               id: (map['id'] is int)
                   ? map['id'] as int
@@ -127,12 +132,12 @@ class AppRouter {
                   map['sender_name'] as String? ??
                   'Chat',
               email: map['email'] as String?,
-              partnerId: (map['partner_id'] is int)
-                  ? map['partner_id'] as int
-                  : int.tryParse(map['partner_id']?.toString() ?? '0') ?? 0,
-              channelId: (map['channel_id'] is int)
-                  ? map['channel_id'] as int
-                  : int.tryParse(map['channel_id']?.toString() ?? ''),
+              partnerId: (rawPartner is int)
+                  ? rawPartner
+                  : int.tryParse(rawPartner?.toString() ?? '0') ?? 0,
+              channelId: (rawChannel is int)
+                  ? rawChannel
+                  : int.tryParse(rawChannel?.toString() ?? ''),
               avatar: map['avatar'] as String?,
               imStatus: map['im_status'] as String? ?? 'offline',
             );
@@ -142,7 +147,8 @@ class AppRouter {
               id: int.tryParse(q['id'] ?? '0') ?? 0,
               name: q['name'] ?? q['sender_name'] ?? 'Chat',
               email: q['email'],
-              partnerId: int.tryParse(q['partner_id'] ?? '0') ?? 0,
+              partnerId:
+                  int.tryParse(q['partner_id'] ?? q['sender_id'] ?? '0') ?? 0,
               channelId: int.tryParse(q['channel_id'] ?? ''),
               avatar: q['avatar'],
               imStatus: q['im_status'] ?? 'offline',
@@ -224,18 +230,24 @@ class AppRouter {
       ),
       GoRoute(
         path: audioCall,
+        redirect: (_, __) =>
+            PremiumEntitlementService.instance.canMakeVoiceCall ? null : home,
         pageBuilder: (context, state) => MaterialPage(
           child: AudioCallScreen(extra: state.extra as Map<String, dynamic>?),
         ),
       ),
       GoRoute(
         path: videoCall,
+        redirect: (_, __) =>
+            PremiumEntitlementService.instance.canMakeVideoCall ? null : home,
         pageBuilder: (context, state) => MaterialPage(
           child: VideoCallScreen(extra: state.extra as Map<String, dynamic>?),
         ),
       ),
       GoRoute(
         path: groupCall,
+        redirect: (_, __) =>
+            PremiumEntitlementService.instance.canUseGroupCalls ? null : home,
         pageBuilder: (context, state) {
           final extra = state.extra as Map<String, dynamic>? ?? {};
           final channelName =
@@ -260,6 +272,8 @@ class AppRouter {
       ),
       GoRoute(
         path: rtcConnect,
+        redirect: (_, __) =>
+            PremiumEntitlementService.instance.isPremiumUser ? null : home,
         pageBuilder: (context, state) =>
             const MaterialPage(child: RtcConnectionScreen()),
       ),

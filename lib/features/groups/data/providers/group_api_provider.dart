@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/network/odoo_bus_service.dart';
+import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../../chat/data/repositories/reaction_repository.dart';
 import '../../../chat/data/services/odoo_discuss_service.dart';
@@ -108,6 +109,25 @@ class GroupNotifier extends StateNotifier<GroupState> {
       // Subscribe shared Odoo Bus to all groups for live chat-list updates
       for (final g in groups) {
         OdooBusService.instance.subscribeDiscussChannel(g.channelId);
+      }
+      // Auto-hydrate missing partner_id from group membership list if needed
+      final existingPid = await StorageService.instance.getPartnerId();
+      if (existingPid == null || existingPid <= 0) {
+        final myName =
+            (await StorageService.instance.getUserName())?.trim().toLowerCase();
+        if (myName != null && myName.isNotEmpty) {
+          for (final g in groups) {
+            final members = g.members;
+            if (members == null) continue;
+            for (final member in members) {
+              if (member.partnerId > 0 &&
+                  member.name.trim().toLowerCase() == myName) {
+                await StorageService.instance.savePartnerId(member.partnerId);
+                break;
+              }
+            }
+          }
+        }
       }
       state = state.copyWith(groups: groups, isLoading: false, error: null);
     } else {
@@ -237,6 +257,7 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
   final StorageService _storage;
 
   StreamSubscription<OdooBusMessageEvent>? _msgSub;
+  StreamSubscription<ChatMessageModel>? _directReplySub;
   StreamSubscription<OdooTypingEvent>? _typingSub;
   StreamSubscription<OdooReactionEvent>? _reactionSub;
   StreamSubscription<OdooMessageUpdateEvent>? _updateSub;
@@ -244,6 +265,7 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
   final Map<int, String> _activeTypers = {};
   final Map<int, Timer> _typerTimers = {};
   Timer? _outgoingTypingDebounce;
+  Timer? _outgoingTypingHeartbeat;
   bool _isCurrentlyTypingOut = false;
   int? _myPartnerId;
   String? _myName;
@@ -266,8 +288,42 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
     _myName = await _storage.getUserName();
   }
 
+  bool? _resolveGroupIsMe(ChatMessageModel msg) {
+    if (msg.isMe != null) return msg.isMe!;
+    if (_myPartnerId != null && _myPartnerId! > 0 && msg.author.id > 0) {
+      return msg.author.id == _myPartnerId;
+    }
+    final cleanMyName = _myName?.trim().toLowerCase() ?? '';
+    final cleanAuthorName = msg.author.name.trim().toLowerCase();
+    if (cleanMyName.isNotEmpty &&
+        cleanAuthorName.isNotEmpty &&
+        cleanAuthorName != 'user') {
+      return cleanAuthorName == cleanMyName;
+    }
+    return null;
+  }
+
+  Future<void> _persistDiscoveredPartnerId(int partnerId) async {
+    if (partnerId <= 0 || _myPartnerId == partnerId) return;
+    _myPartnerId = partnerId;
+    await _storage.savePartnerId(partnerId);
+  }
+
   void _subscribeBus() {
     final bus = OdooBusService.instance;
+
+    _directReplySub?.cancel();
+    _directReplySub = NotificationService.onDirectReplySent.listen((msg) {
+      if (!mounted) return;
+      if (state.currentGroupId == null ||
+          msg.channelId != state.currentGroupId) {
+        return;
+      }
+      if (msg.author.id > 0 && (_myPartnerId == null || _myPartnerId! <= 0)) {
+        unawaited(_persistDiscoveredPartnerId(msg.author.id));
+      }
+      addIncomingMessage(msg.copyWith(isMe: true, deliveryStatus: 'sent'));
+    });
 
     _msgSub?.cancel();
     _msgSub = bus.incomingMessages.listen((event) {
@@ -276,13 +332,18 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
           event.channelId != state.currentGroupId) {
         return;
       }
-      final isMe =
-          event.message.isMe ??
-          (_myPartnerId != null &&
-              _myPartnerId! > 0 &&
-              event.message.author.id == _myPartnerId);
-      addIncomingMessage(event.message.copyWith(isMe: isMe));
-      if (!isMe && event.message.id > 0) {
+      final resolvedIsMe = _resolveGroupIsMe(event.message);
+      if (resolvedIsMe == true &&
+          event.message.author.id > 0 &&
+          (_myPartnerId == null || _myPartnerId! <= 0)) {
+        unawaited(_persistDiscoveredPartnerId(event.message.author.id));
+      }
+      addIncomingMessage(
+        resolvedIsMe != null
+            ? event.message.copyWith(isMe: resolvedIsMe)
+            : event.message,
+      );
+      if (resolvedIsMe == false && event.message.id > 0) {
         unawaited(
           _discussService.markAsRead(
             channelId: event.channelId,
@@ -304,7 +365,7 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
       _typerTimers[event.partnerId]?.cancel();
       if (event.isTyping) {
         _activeTypers[event.partnerId] = event.partnerName;
-        _typerTimers[event.partnerId] = Timer(const Duration(seconds: 5), () {
+        _typerTimers[event.partnerId] = Timer(const Duration(seconds: 8), () {
           _activeTypers.remove(event.partnerId);
           if (mounted) {
             state = state.copyWith(typingNames: _activeTypers.values.toList());
@@ -341,15 +402,26 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
   }
 
   Future<void> loadMessages(int channelId) async {
+    await StorageService.reloadForBackgroundIsolate();
     await _hydrateIdentity();
 
-    // Instant offline cache hydration
+    // Instant offline cache hydration + retain cached reply metadata
+    final cachedReplyMetaById = <int, ChatMessageModel>{};
     final cached = await _storage.getCachedGroupMessages(channelId);
     if (cached != null && cached.isNotEmpty) {
-      final cachedMsgs = cached
-          .whereType<Map>()
-          .map((m) => ChatMessageModel.fromJson(m.cast<String, dynamic>()))
-          .toList();
+      final cachedMsgs = ChatMessageModel.hydrateReplyQuotes(
+        cached
+            .whereType<Map>()
+            .map((m) => ChatMessageModel.fromJson(m.cast<String, dynamic>()))
+            .toList(),
+      );
+      for (final cm in cachedMsgs) {
+        if (cm.id > 0 &&
+            (cm.replyToId != null ||
+                (cm.replyToText != null && cm.replyToText!.isNotEmpty))) {
+          cachedReplyMetaById[cm.id] = cm;
+        }
+      }
       if (mounted) {
         state = state.copyWith(
           currentGroupId: channelId,
@@ -376,10 +448,39 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
     if (!mounted) return;
 
     if (response.success && response.data != null) {
-      final msgs = _sortMessages(
-        response.data!.messages
-            .map((m) => m.toChatMessageModel(channelId: channelId))
-            .toList(),
+      final rawMsgs = response.data!.messages
+          .map((m) => m.toChatMessageModel(channelId: channelId))
+          .toList();
+      if (_myPartnerId == null || _myPartnerId! <= 0) {
+        for (final m in rawMsgs) {
+          if (m.isMe == true && m.author.id > 0) {
+            await _persistDiscoveredPartnerId(m.author.id);
+            break;
+          }
+        }
+      }
+      final msgs = ChatMessageModel.hydrateReplyQuotes(
+        _sortMessages(
+          rawMsgs.map((m) {
+            final cachedMeta = cachedReplyMetaById[m.id];
+            final withReply = cachedMeta == null
+                ? m
+                : m.copyWith(
+                    replyToId: m.replyToId ?? cachedMeta.replyToId,
+                    replyToText:
+                        (m.replyToText != null && m.replyToText!.isNotEmpty)
+                            ? m.replyToText
+                            : cachedMeta.replyToText,
+                    replyToAuthor:
+                        (m.replyToAuthor != null &&
+                                m.replyToAuthor!.isNotEmpty)
+                            ? m.replyToAuthor
+                            : cachedMeta.replyToAuthor,
+                  );
+            final isMe = _resolveGroupIsMe(withReply);
+            return isMe != null ? withReply.copyWith(isMe: isMe) : withReply;
+          }).toList(),
+        ),
       );
       final clearedBefore = await _storage.getChannelClearedBeforeId(channelId);
       final visible = clearedBefore > 0
@@ -404,12 +505,75 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
         channelId,
         msgs.map((m) => m.toJson()).toList(),
       );
+      unawaited(_enrichGroupReplyQuotesFromOdooDiscuss(channelId));
     } else {
       state = state.copyWith(
         isLoading: false,
         error: state.messages.isNotEmpty ? null : response.message,
       );
     }
+  }
+
+  Future<void> _enrichGroupReplyQuotesFromOdooDiscuss(int channelId) async {
+    if (channelId <= 0 || state.messages.isEmpty) return;
+    final res = await _discussService.fetchChannelMessages(
+      channelId: channelId,
+      limit: state.messages.length.clamp(30, 80),
+    );
+    if (!mounted || !res.success || res.data == null) return;
+    if (state.currentGroupId != channelId) return;
+
+    final discussById = <int, ChatMessageModel>{
+      for (final m in res.data!)
+        if (m.id > 0 &&
+            (m.replyToId != null ||
+                (m.replyToText != null && m.replyToText!.isNotEmpty) ||
+                m.reactionDetails.isNotEmpty))
+          m.id: m,
+    };
+    if (discussById.isEmpty) return;
+
+    var changed = false;
+    final patched = state.messages.map((m) {
+      final d = discussById[m.id];
+      if (d == null) return m;
+      final nextReplyId = m.replyToId ?? d.replyToId;
+      final nextReplyText =
+          (m.replyToText != null && m.replyToText!.isNotEmpty)
+              ? m.replyToText
+              : d.replyToText;
+      final nextReplyAuthor =
+          (m.replyToAuthor != null && m.replyToAuthor!.isNotEmpty)
+              ? m.replyToAuthor
+              : d.replyToAuthor;
+      final needsReactionDetails =
+          d.reactionDetails.isNotEmpty &&
+          (m.reactionDetails.isEmpty ||
+              m.reactionDetails.values.any((r) => r.partnerIds.isEmpty));
+      if (nextReplyId != m.replyToId ||
+          nextReplyText != m.replyToText ||
+          nextReplyAuthor != m.replyToAuthor ||
+          needsReactionDetails) {
+        changed = true;
+        return m.copyWith(
+          replyToId: nextReplyId,
+          replyToText: nextReplyText,
+          replyToAuthor: nextReplyAuthor,
+          reactionDetails: needsReactionDetails ? d.reactionDetails : null,
+        );
+      }
+      return m;
+    }).toList();
+
+    if (!changed) return;
+    final hydrated = ChatMessageModel.hydrateReplyQuotes(patched);
+    state = state.copyWith(messages: hydrated);
+    unawaited(
+      _storage.cacheGroupMessages(
+        channelId,
+        hydrated.map((m) => m.toJson()).toList(),
+      ),
+    );
   }
 
   Future<void> loadOlderMessages() async {
@@ -467,37 +631,99 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
   }
 
   void addIncomingMessage(ChatMessageModel msg) {
-    final existingIdx = state.messages.indexWhere((m) => m.id == msg.id);
-    if (existingIdx != -1) return;
+    final resolvedIncomingIsMe = _resolveGroupIsMe(msg);
+    final normalizedMsg = resolvedIncomingIsMe != null && msg.isMe == null
+        ? msg.copyWith(isMe: resolvedIncomingIsMe)
+        : msg;
+
+    final existingIdx = state.messages.indexWhere(
+      (m) => m.id == normalizedMsg.id,
+    );
+    if (existingIdx != -1) {
+      final existing = state.messages[existingIdx];
+      final updated = List<ChatMessageModel>.from(state.messages);
+      final upgradedAuthor =
+          (existing.author.id <= 0 && normalizedMsg.author.id > 0) ||
+                  (existing.author.name == 'User' &&
+                      normalizedMsg.author.name.isNotEmpty &&
+                      normalizedMsg.author.name != 'User')
+              ? normalizedMsg.author
+              : existing.author;
+      bool? upgradedIsMe;
+      if (existing.isMe == true || normalizedMsg.isMe == true) {
+        upgradedIsMe = true;
+      } else if (existing.author.id <= 0 && upgradedAuthor.id > 0) {
+        upgradedIsMe = _resolveGroupIsMe(
+          existing.copyWith(author: upgradedAuthor),
+        );
+      } else {
+        upgradedIsMe = existing.isMe ?? normalizedMsg.isMe;
+      }
+      updated[existingIdx] = existing.copyWith(
+        body: normalizedMsg.body.isNotEmpty ? normalizedMsg.body : existing.body,
+        author: upgradedAuthor,
+        isMe: upgradedIsMe,
+        replyToId: existing.replyToId ?? normalizedMsg.replyToId,
+        replyToText:
+            (existing.replyToText != null && existing.replyToText!.isNotEmpty)
+                ? existing.replyToText
+                : normalizedMsg.replyToText,
+        replyToAuthor:
+            (existing.replyToAuthor != null &&
+                    existing.replyToAuthor!.isNotEmpty)
+                ? existing.replyToAuthor
+                : normalizedMsg.replyToAuthor,
+        attachments: normalizedMsg.attachments.isNotEmpty
+            ? normalizedMsg.attachments
+            : existing.attachments,
+        reactionDetails: normalizedMsg.reactionDetails.isNotEmpty
+            ? normalizedMsg.reactionDetails
+            : existing.reactionDetails,
+        deliveryStatus: existing.deliveryStatus == 'sending'
+            ? 'sent'
+            : existing.deliveryStatus,
+      );
+      final hydratedExisting = ChatMessageModel.hydrateReplyQuotes(updated);
+      state = state.copyWith(messages: hydratedExisting);
+      if (state.currentGroupId != null) {
+        unawaited(
+          _storage.cacheGroupMessages(
+            state.currentGroupId!,
+            hydratedExisting.map((m) => m.toJson()).toList(),
+          ),
+        );
+      }
+      return;
+    }
 
     final optimisticIdx = state.messages.indexWhere(
       (m) =>
           m.id < 0 &&
           m.isMe == true &&
-          m.cleanBody == msg.cleanBody &&
-          m.attachments.length == msg.attachments.length,
+          m.cleanBody == normalizedMsg.cleanBody &&
+          m.attachments.length == normalizedMsg.attachments.length,
     );
 
     List<ChatMessageModel> updated;
     if (optimisticIdx != -1) {
       final opt = state.messages[optimisticIdx];
       updated = List<ChatMessageModel>.from(state.messages);
-      updated[optimisticIdx] = msg.copyWith(
+      updated[optimisticIdx] = normalizedMsg.copyWith(
         isMe: true,
         deliveryStatus: 'sent',
-        replyToText: msg.replyToText ?? opt.replyToText,
-        replyToAuthor: msg.replyToAuthor ?? opt.replyToAuthor,
-        replyToId: msg.replyToId ?? opt.replyToId,
-        attachments: msg.attachments.isNotEmpty
-            ? msg.attachments
+        replyToText: normalizedMsg.replyToText ?? opt.replyToText,
+        replyToAuthor: normalizedMsg.replyToAuthor ?? opt.replyToAuthor,
+        replyToId: normalizedMsg.replyToId ?? opt.replyToId,
+        attachments: normalizedMsg.attachments.isNotEmpty
+            ? normalizedMsg.attachments
             : opt.attachments,
         clearUploadProgress: true,
       );
     } else {
-      updated = [...state.messages, msg];
+      updated = [...state.messages, normalizedMsg];
     }
 
-    updated = _sortMessages(updated);
+    updated = ChatMessageModel.hydrateReplyQuotes(_sortMessages(updated));
     state = state.copyWith(messages: updated);
 
     if (state.currentGroupId != null) {
@@ -517,11 +743,23 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
     if (hasText && !_isCurrentlyTypingOut) {
       _isCurrentlyTypingOut = true;
       unawaited(_discussService.notifyTyping(channelId: chId, isTyping: true));
+      _outgoingTypingHeartbeat?.cancel();
+      _outgoingTypingHeartbeat = Timer.periodic(const Duration(seconds: 4), (_) {
+        if (_isCurrentlyTypingOut && state.currentGroupId != null) {
+          unawaited(
+            _discussService.notifyTyping(
+              channelId: state.currentGroupId!,
+              isTyping: true,
+            ),
+          );
+        }
+      });
     }
 
     _outgoingTypingDebounce?.cancel();
     if (hasText) {
       _outgoingTypingDebounce = Timer(const Duration(seconds: 4), () {
+        _outgoingTypingHeartbeat?.cancel();
         if (_isCurrentlyTypingOut && state.currentGroupId != null) {
           _isCurrentlyTypingOut = false;
           unawaited(
@@ -533,6 +771,7 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
         }
       });
     } else if (_isCurrentlyTypingOut) {
+      _outgoingTypingHeartbeat?.cancel();
       _isCurrentlyTypingOut = false;
       unawaited(_discussService.notifyTyping(channelId: chId, isTyping: false));
     }
@@ -850,25 +1089,33 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
   }
 
   void _applyBusReaction(OdooReactionEvent event) {
+    final activeGroupId = state.currentGroupId;
+    if (event.channelId != null &&
+        event.channelId! > 0 &&
+        activeGroupId != null &&
+        event.channelId != activeGroupId) {
+      return; // Prevent cross-channel reaction leaks
+    }
+
     final idx = state.messages.indexWhere((m) => m.id == event.messageId);
     if (idx == -1) return;
-    final m = state.messages[idx];
-    final details = Map<String, MessageReactionDetail>.from(m.reactionDetails);
-    if (event.isRemove || (event.count != null && event.count! <= 0)) {
-      details.remove(event.emoji);
-    } else {
-      final cur = details[event.emoji];
-      details[event.emoji] = MessageReactionDetail(
-        emoji: event.emoji,
-        count: event.count ?? ((cur?.count ?? 0) + 1),
-        partnerIds: cur?.partnerIds ?? const [],
-        partnerNames: cur?.partnerNames ?? const [],
-      );
-    }
+
     _updateMessageById(
       event.messageId,
-      (msg) => msg.copyWith(reactionDetails: details),
+      (msg) => ReactionRepository.applyRealtimeReactionEvent(
+        message: msg,
+        event: event,
+      ),
     );
+
+    if (activeGroupId != null) {
+      unawaited(
+        _storage.cacheGroupMessages(
+          activeGroupId,
+          state.messages.map((m) => m.toJson()).toList(),
+        ),
+      );
+    }
   }
 
   void _updateMessageById(
@@ -927,10 +1174,12 @@ class GroupMessagesNotifier extends StateNotifier<GroupMessagesState> {
     }
     _activeUploadTokens.clear();
     _msgSub?.cancel();
+    _directReplySub?.cancel();
     _typingSub?.cancel();
     _reactionSub?.cancel();
     _updateSub?.cancel();
     _outgoingTypingDebounce?.cancel();
+    _outgoingTypingHeartbeat?.cancel();
     for (final t in _typerTimers.values) {
       t.cancel();
     }

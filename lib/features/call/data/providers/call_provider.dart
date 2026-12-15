@@ -9,6 +9,7 @@ import '../services/call_signaling_service.dart';
 import '../services/webrtc_service.dart';
 import '../services/odoo_rtc_service.dart';
 import '../services/callkit_service.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
 import '../../../../core/network/api_constants.dart';
 import '../../../../core/network/odoo_bus_service.dart';
 import '../../../chat/data/providers/chat_api_provider.dart';
@@ -185,6 +186,9 @@ class CallManagerNotifier extends StateNotifier<CallStateData> {
 
   void _handleRtcSessionsUpdate(Map<String, dynamic> data) {
     if (!mounted) return;
+    if (!PremiumEntitlementService.instance.canReceiveCalls) {
+      return; // Premium-only calling: never surface incoming calls for free users
+    }
     final chId = data['id'] as int?;
     if (chId == null || chId <= 0) return;
 
@@ -289,13 +293,29 @@ class CallManagerNotifier extends StateNotifier<CallStateData> {
     );
   }
 
-  /// Start a 1-to-1 call on an Odoo Discuss channel
+  /// Start a 1-to-1 call on an Odoo Discuss channel (Premium-only feature).
   Future<bool> startCall({
     int? channelId,
     required int calleePartnerId,
     String? calleeName,
     CallType callType = CallType.audio,
   }) async {
+    final isVideoCall = callType == CallType.video;
+    if (!PremiumEntitlementService.instance.current.canMakeCall(
+      isVideo: isVideoCall,
+    )) {
+      RtcLogger.instance.log(
+        'Blocked outgoing ${callType.toJson()} call: Premium subscription required.',
+        tag: 'CALL-AUTH',
+      );
+      state = state.copyWith(
+        status: CallState.idle,
+        clearActiveCall: true,
+        error: 'Voice & Video calling requires a Premium subscription.',
+      );
+      return false;
+    }
+
     _isEndingCall = false;
     final displayName = calleeName ?? 'Contact #$calleePartnerId';
     int targetChannelId = channelId ?? 0;
@@ -386,6 +406,7 @@ class CallManagerNotifier extends StateNotifier<CallStateData> {
     int? remoteSessionId,
   }) {
     if (!mounted) return;
+    if (!PremiumEntitlementService.instance.canReceiveCalls) return;
     if (state.status != CallState.idle) return;
 
     state = state.copyWith(
@@ -411,6 +432,7 @@ class CallManagerNotifier extends StateNotifier<CallStateData> {
     required CallType callType,
   }) {
     if (!mounted) return;
+    if (!PremiumEntitlementService.instance.canReceiveCalls) return;
     if (state.status != CallState.idle) return;
 
     state = state.copyWith(
@@ -431,6 +453,7 @@ class CallManagerNotifier extends StateNotifier<CallStateData> {
 
   void handleBusEvent(String eventName, Map<String, dynamic> payload) {
     if (eventName == 'incoming' || eventName == 'call') {
+      if (!PremiumEntitlementService.instance.canReceiveCalls) return;
       final callId =
           int.tryParse(payload['call_id']?.toString() ?? '') ??
           int.tryParse(payload['channel_id']?.toString() ?? '') ??
@@ -445,6 +468,7 @@ class CallManagerNotifier extends StateNotifier<CallStateData> {
   }
 
   Future<bool> acceptCall() async {
+    if (!PremiumEntitlementService.instance.canReceiveCalls) return false;
     if (state.status != CallState.ringing) return false;
 
     final channelId = state.activeCall?.id ?? _rtcService.channelId;

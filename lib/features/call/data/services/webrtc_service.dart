@@ -541,8 +541,10 @@ class WebRtcService {
     _hasRemoteDescription = false;
     _queuedRemoteCandidates.clear();
 
-    // Release wakelock
-    await WakelockPlus.disable();
+    // Release wakelock safely (never abort cleanup if plugin channel unavailable)
+    try {
+      await WakelockPlus.disable();
+    } catch (_) {}
 
     await _dataChannel?.close();
     _dataChannel = null;
@@ -563,8 +565,12 @@ class WebRtcService {
     await _peerConnection?.dispose();
     _peerConnection = null;
 
-    // Reset renderers
-    localRenderer.srcObject = null;
-    remoteRenderer.srcObject = null;
+    // Reset renderers safely (skip if never initialized)
+    try {
+      localRenderer.srcObject = null;
+    } catch (_) {}
+    try {
+      remoteRenderer.srcObject = null;
+    } catch (_) {}
   }
 }

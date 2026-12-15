@@ -29,14 +29,14 @@ class _BinaryMockAdapter implements HttpClientAdapter {
 
 void main() {
   group('AppEnvironmentConfig Tests', () {
-    test('defaults to verified Odoo 18 backend URL and discuss_app database', () {
+    test('defaults to verified Odoo 18 backend URL and test18 database', () {
       final dev = AppEnvironmentConfig.forEnvironment(
         AppEnvironment.development,
         baseUrlOverride: '',
         dbOverride: '',
       );
-      expect(dev.baseUrl, 'https://0197-117-204-118-204.ngrok-free.app');
-      expect(dev.database, 'discuss_app');
+      expect(dev.baseUrl, 'https://sanitizer-marsupial-delegator.ngrok-free.dev');
+      expect(dev.database, 'test18');
       expect(dev.enableDebugLogs, isTrue);
 
       final prod = AppEnvironmentConfig.forEnvironment(

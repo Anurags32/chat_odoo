@@ -117,24 +117,28 @@ class OdooDiscussService {
         : ApiResponse.error(res.message ?? 'Failed to mark messages as read');
   }
 
-  /// Fetch paginated older messages before [beforeMessageId] (Odoo 18 standard).
-  Future<ApiResponse<List<ChatMessageModel>>> fetchOlderMessages({
+  /// Fetch latest messages for a channel from Odoo 18 standard `/discuss/channel/messages`
+  /// (includes full normalized `parentMessage` reply references even when custom
+  /// `/api/chat/channel` controllers omit `parent_id`).
+  Future<ApiResponse<List<ChatMessageModel>>> fetchChannelMessages({
     required int channelId,
-    required int beforeMessageId,
+    int? beforeMessageId,
     int limit = 30,
   }) async {
+    final params = <String, dynamic>{
+      'channel_id': channelId,
+      'limit': limit,
+      if (beforeMessageId != null && beforeMessageId > 0)
+        'before': beforeMessageId,
+    };
     final res = await _jsonRpc(
       ApiConstants.discussChannelMessages,
-      {
-        'channel_id': channelId,
-        'before': beforeMessageId,
-        'limit': limit,
-      },
-      fallbackError: 'Failed to load older messages',
+      params,
+      fallbackError: 'Failed to load channel messages',
     );
     if (!res.success) {
       return ApiResponse.error(
-        res.message ?? 'Failed to load older messages',
+        res.message ?? 'Failed to load channel messages',
         statusCode: res.statusCode,
       );
     }
@@ -161,18 +165,147 @@ class OdooDiscussService {
         }
       }
 
+      // Index Odoo 18 Store `MessageReactions` / `mail.message.reaction` by message ID
+      final reactionsByMessageId = <int, List<Map<String, dynamic>>>{};
+      for (final rxKey in const ['MessageReactions', 'mail.message.reaction']) {
+        final rawRxList = data[rxKey];
+        if (rawRxList is! List) continue;
+        for (final item in rawRxList) {
+          if (item is! Map) continue;
+          final rxMap = Map<String, dynamic>.from(item.cast<String, dynamic>());
+          final rawMsg = rxMap['message'] ?? rxMap['message_id'];
+          var mid = rawMsg is Map
+              ? (rawMsg['id'] is int
+                    ? rawMsg['id'] as int
+                    : int.tryParse(rawMsg['id']?.toString() ?? '0') ?? 0)
+              : (rawMsg is int
+                    ? rawMsg
+                    : int.tryParse(rawMsg?.toString() ?? '0') ?? 0);
+          if (mid <= 0 && rxMap['id'] is String) {
+            final sep = (rxMap['id'] as String).indexOf('_');
+            if (sep > 0) {
+              mid = int.tryParse((rxMap['id'] as String).substring(0, sep)) ?? 0;
+            }
+          }
+          if (mid <= 0) continue;
+
+          // Normalize personas/partner_ids to enriched persona maps
+          final personas = <Map<String, dynamic>>[];
+          for (final field in const ['personas', 'partner_ids', 'partners']) {
+            final rawP = rxMap[field];
+            if (rawP is! List) continue;
+            for (final p in rawP) {
+              if (p is Map) {
+                final pid = p['id'] is int
+                    ? p['id'] as int
+                    : int.tryParse(p['id']?.toString() ?? '0') ?? 0;
+                if (pid > 0) {
+                  personas.add({
+                    'id': pid,
+                    if ((p['name'] ?? partners[pid]?['name']) != null)
+                      'name': (p['name'] ?? partners[pid]?['name']).toString(),
+                  });
+                }
+              } else if (p is int && p > 0) {
+                personas.add({
+                  'id': p,
+                  if (partners[p]?['name'] != null)
+                    'name': partners[p]!['name'].toString(),
+                });
+              }
+            }
+          }
+          if (personas.isNotEmpty) {
+            rxMap['personas'] = personas;
+          }
+          reactionsByMessageId.putIfAbsent(mid, () => []).add(rxMap);
+        }
+      }
+
       final rawList = data['mail.message'] ?? result['messages'];
       if (rawList is List) {
+        final messagesById = <int, Map<String, dynamic>>{};
+        for (final item in rawList) {
+          if (item is Map && item['id'] is int) {
+            messagesById[item['id'] as int] = item.cast<String, dynamic>();
+          }
+        }
+
+        Map<String, dynamic>? enrichAuthor(dynamic rawAuthor) {
+          if (rawAuthor is Map) {
+            final m = rawAuthor.cast<String, dynamic>();
+            final pid = m['id'] is int
+                ? m['id'] as int
+                : int.tryParse(m['id']?.toString() ?? '0') ?? 0;
+            if (pid > 0 && partners.containsKey(pid)) {
+              return {
+                ...partners[pid]!,
+                ...m,
+                if (m['name'] == null || m['name'].toString().trim().isEmpty)
+                  'name': partners[pid]!['name'],
+              };
+            }
+            return m;
+          } else if (rawAuthor is int && partners.containsKey(rawAuthor)) {
+            return partners[rawAuthor];
+          }
+          return null;
+        }
+
+        List<dynamic> enrichAttachments(dynamic rawAtts) {
+          if (rawAtts is! List) return const [];
+          return rawAtts
+              .map((a) => a is int ? (attachments[a] ?? {'id': a}) : a)
+              .toList();
+        }
+
         for (final item in rawList) {
           if (item is Map) {
             final map = Map<String, dynamic>.from(item.cast<String, dynamic>());
-            if (map['author'] is int && partners.containsKey(map['author'])) {
-              map['author'] = partners[map['author']];
+            final mid = map['id'] is int
+                ? map['id'] as int
+                : int.tryParse(map['id']?.toString() ?? '0') ?? 0;
+            if (mid > 0 && reactionsByMessageId.containsKey(mid)) {
+              map['reactions'] = reactionsByMessageId[mid];
             }
+            final resolvedAuthor = enrichAuthor(map['author'] ?? map['author_id']);
+            if (resolvedAuthor != null) map['author'] = resolvedAuthor;
             if (map['attachments'] is List) {
-              map['attachments'] = (map['attachments'] as List)
-                  .map((a) => a is int ? (attachments[a] ?? {'id': a}) : a)
-                  .toList();
+              map['attachments'] = enrichAttachments(map['attachments']);
+            }
+            final rawParent =
+                map['parentMessage'] ?? map['parent_message'] ?? map['parent_id'];
+            if (rawParent != null && rawParent != false) {
+              final parentId = rawParent is Map
+                  ? (rawParent['id'] is int
+                        ? rawParent['id'] as int
+                        : int.tryParse(rawParent['id']?.toString() ?? '0') ?? 0)
+                  : (rawParent is int
+                        ? rawParent
+                        : int.tryParse(rawParent.toString()) ?? 0);
+              Map<String, dynamic>? parentMap;
+              if (rawParent is Map) {
+                parentMap = Map<String, dynamic>.from(
+                  rawParent.cast<String, dynamic>(),
+                );
+                if (parentId > 0 && messagesById.containsKey(parentId)) {
+                  parentMap = {...messagesById[parentId]!, ...parentMap};
+                }
+              } else if (parentId > 0 && messagesById.containsKey(parentId)) {
+                parentMap = Map<String, dynamic>.from(messagesById[parentId]!);
+              }
+              if (parentMap != null) {
+                final pAuthor = enrichAuthor(
+                  parentMap['author'] ?? parentMap['author_id'],
+                );
+                if (pAuthor != null) parentMap['author'] = pAuthor;
+                if (parentMap['attachments'] is List) {
+                  parentMap['attachments'] = enrichAttachments(
+                    parentMap['attachments'],
+                  );
+                }
+                map['parentMessage'] = parentMap;
+              }
             }
             map['channel_id'] ??= channelId;
             parsed.add(ChatMessageModel.fromJson(map));
@@ -192,10 +325,24 @@ class OdooDiscussService {
       }
     }
 
-    // Return chronologically ascending (oldest -> newest)
+    // Return chronologically ascending (oldest -> newest) with reply quotes hydrated
     parsed.sort((a, b) => a.id.compareTo(b.id));
-    return ApiResponse.success(parsed, statusCode: res.statusCode);
+    return ApiResponse.success(
+      ChatMessageModel.hydrateReplyQuotes(parsed),
+      statusCode: res.statusCode,
+    );
   }
+
+  /// Fetch paginated older messages before [beforeMessageId] (Odoo 18 standard).
+  Future<ApiResponse<List<ChatMessageModel>>> fetchOlderMessages({
+    required int channelId,
+    required int beforeMessageId,
+    int limit = 30,
+  }) => fetchChannelMessages(
+    channelId: channelId,
+    beforeMessageId: beforeMessageId,
+    limit: limit,
+  );
 
   /// Edit or delete a `mail.message` according to Odoo permissions.
   /// Passing empty [newBody] clears content (Odoo's native soft-delete mechanism).

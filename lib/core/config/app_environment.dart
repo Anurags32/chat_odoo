@@ -36,12 +36,12 @@ class AppEnvironmentConfig {
     defaultValue: '',
   );
 
-  /// Single centralized default backend URL (verified Odoo 18.0 backend).
+  /// Single centralized default backend URL (configurable dev/staging/prod).
   static const String defaultBackendBaseUrl =
-      'https://0197-117-204-118-204.ngrok-free.app';
+      'https://sanitizer-marsupial-delegator.ngrok-free.dev';
 
-  /// Single centralized default database name on the verified Odoo 18.0 backend.
-  static const String defaultBackendDb = 'discuss_app';
+  /// Single centralized default database name on the active Odoo 18.0 backend.
+  static const String defaultBackendDb = 'test18';
 
   static const String _stagingBaseUrl = String.fromEnvironment(
     'ODOO_STAGING_URL',

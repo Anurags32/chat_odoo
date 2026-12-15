@@ -27,6 +27,39 @@ void main() {
       expect(NotificationService.instance.activeChannelId, isNull);
     });
 
+    test('isGroupPayload handles empty/false group_name without misrouting DM replies', () {
+      expect(
+        NotificationService.isGroupPayload({
+          'channel_id': '4',
+          'is_group': 'false',
+          'group_name': '',
+        }),
+        isFalse,
+      );
+      expect(
+        NotificationService.isGroupPayload({
+          'channel_id': '4',
+          'group_name': 'false',
+        }),
+        isFalse,
+      );
+      expect(
+        NotificationService.isGroupPayload({
+          'channel_id': '9',
+          'is_group': 'true',
+          'group_name': 'Engineering',
+        }),
+        isTrue,
+      );
+      expect(
+        NotificationService.isGroupPayload({
+          'channel_id': '9',
+          'group_name': 'Engineering',
+        }),
+        isTrue,
+      );
+    });
+
     test('sendDirectReply validates empty/invalid payloads safely', () async {
       expect(
         await NotificationService.sendDirectReply(

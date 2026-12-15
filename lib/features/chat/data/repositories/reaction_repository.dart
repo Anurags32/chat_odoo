@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/network/api_response.dart';
+import '../../../../core/network/odoo_bus_service.dart';
 import '../../domain/models/channel_model.dart';
 import '../services/reaction_service.dart';
 
@@ -146,6 +147,165 @@ class ReactionRepository {
       updatedMessage: message.copyWith(reactionDetails: details),
       isAdding: isAdding,
     );
+  }
+
+  /// Pure, idempotent reducer applying a real-time WebSocket [OdooReactionEvent]
+  /// (`message_reaction`, `mail.message/reaction`, or Odoo 18 `mail.message.reaction`)
+  /// onto [message] without duplicating counts or overwriting other users' reactions.
+  static ChatMessageModel applyRealtimeReactionEvent({
+    required ChatMessageModel message,
+    required OdooReactionEvent event,
+  }) {
+    final emoji = event.emoji.trim();
+    if (emoji.isEmpty) return message;
+
+    final details = Map<String, MessageReactionDetail>.from(
+      message.reactionDetails,
+    );
+    // Hydrate from legacy count map if reactionDetails was empty
+    if (details.isEmpty && message.reactions.isNotEmpty) {
+      message.reactions.forEach((k, v) {
+        if (v > 0) {
+          details[k] = MessageReactionDetail(emoji: k, count: v);
+        }
+      });
+    }
+
+    final existing = details[emoji];
+
+    // Case A: Authoritative Odoo 18 Store snapshot carrying full `partnerIds`
+    if (event.partnerIds.isNotEmpty &&
+        event.partnerId == null &&
+        !event.isRemove) {
+      final count = (event.count != null && event.count! >= event.partnerIds.length)
+          ? event.count!
+          : event.partnerIds.length;
+      if (count <= 0) {
+        details.remove(emoji);
+      } else {
+        details[emoji] = MessageReactionDetail(
+          emoji: emoji,
+          count: count,
+          partnerIds: List<int>.from(event.partnerIds),
+          partnerNames: List<String>.from(event.partnerNames),
+        );
+      }
+      return message.copyWith(reactionDetails: details);
+    }
+
+    // Case B: Remove reaction (`action == "remove"` or explicit count == 0)
+    if (event.isRemove || (event.count != null && event.count! <= 0)) {
+      if (existing == null) return message;
+
+      if (event.count != null && event.count! <= 0 && event.partnerId == null) {
+        details.remove(emoji);
+        return message.copyWith(reactionDetails: details);
+      }
+
+      final pIds = List<int>.from(existing.partnerIds);
+      final pNames = List<String>.from(existing.partnerNames);
+
+      if (event.partnerId != null && event.partnerId! > 0) {
+        // Idempotent guard: only skip if we already hold a complete reactor list
+        // for `existing.count` AND this partner was already removed (e.g. optimistic
+        // toggle + WS echo), AND the server didn't report a lower authoritative count.
+        final hasCompletePartnerList =
+            pIds.isNotEmpty && pIds.length >= existing.count;
+        final serverCountLower =
+            event.count != null && event.count! < existing.count;
+        if (hasCompletePartnerList &&
+            !pIds.contains(event.partnerId!) &&
+            !serverCountLower) {
+          return message;
+        }
+        pIds.remove(event.partnerId!);
+        if (event.partnerName != null && event.partnerName!.isNotEmpty) {
+          pNames.remove(event.partnerName!);
+        }
+      }
+
+      final computedCount = event.count != null
+          ? event.count!
+          : (existing.count - 1).clamp(0, 9999);
+      final nextCount =
+          pIds.isNotEmpty && computedCount < pIds.length
+              ? pIds.length
+              : computedCount;
+
+      if (nextCount <= 0) {
+        details.remove(emoji);
+      } else {
+        details[emoji] = existing.copyWith(
+          count: nextCount,
+          partnerIds: pIds,
+          partnerNames: pNames,
+        );
+      }
+      return message.copyWith(reactionDetails: details);
+    }
+
+    // Case C: Add reaction (`action == "add"`)
+    final pIds = List<int>.from(existing?.partnerIds ?? const <int>[]);
+    final pNames = List<String>.from(existing?.partnerNames ?? const <String>[]);
+
+    var partnerAdded = false;
+    if (event.partnerId != null && event.partnerId! > 0) {
+      if (pIds.contains(event.partnerId!)) {
+        // Idempotent guard: partner already reacted (e.g. optimistic update
+        // followed by WebSocket echo) — update name/count if richer, never double-count!
+        if (event.partnerName != null &&
+            event.partnerName!.isNotEmpty &&
+            !pNames.contains(event.partnerName!)) {
+          pNames.add(event.partnerName!);
+        }
+        final reconciledCount =
+            (event.count != null && event.count! >= pIds.length)
+                ? event.count!
+                : (existing!.count >= pIds.length
+                      ? existing.count
+                      : pIds.length);
+        details[emoji] = existing!.copyWith(
+          count: reconciledCount,
+          partnerIds: pIds,
+          partnerNames: pNames,
+        );
+        return message.copyWith(reactionDetails: details);
+      }
+      pIds.add(event.partnerId!);
+      partnerAdded = true;
+      if (event.partnerName != null &&
+          event.partnerName!.isNotEmpty &&
+          !pNames.contains(event.partnerName!)) {
+        pNames.add(event.partnerName!);
+      }
+    } else if (event.partnerIds.isNotEmpty) {
+      for (final pid in event.partnerIds) {
+        if (!pIds.contains(pid)) {
+          pIds.add(pid);
+          partnerAdded = true;
+        }
+      }
+      for (final name in event.partnerNames) {
+        if (name.isNotEmpty && !pNames.contains(name)) {
+          pNames.add(name);
+        }
+      }
+    }
+
+    final baseCount = existing?.count ?? 0;
+    final nextCount = event.count != null
+        ? (event.count! >= pIds.length ? event.count! : pIds.length)
+        : (partnerAdded
+              ? (baseCount + 1 >= pIds.length ? baseCount + 1 : pIds.length)
+              : (baseCount + 1));
+
+    details[emoji] = MessageReactionDetail(
+      emoji: emoji,
+      count: nextCount,
+      partnerIds: pIds,
+      partnerNames: pNames,
+    );
+    return message.copyWith(reactionDetails: details);
   }
 }
 

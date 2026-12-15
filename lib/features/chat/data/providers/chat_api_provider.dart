@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/network/odoo_bus_service.dart';
+import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../domain/models/channel_model.dart';
 import '../repositories/reaction_repository.dart';
@@ -81,6 +83,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
   final StorageService _storage;
 
   StreamSubscription<OdooBusMessageEvent>? _msgSub;
+  StreamSubscription<ChatMessageModel>? _directReplySub;
   StreamSubscription<OdooTypingEvent>? _typingSub;
   StreamSubscription<OdooReactionEvent>? _reactionSub;
   StreamSubscription<OdooReadReceiptEvent>? _receiptSub;
@@ -88,6 +91,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
   final Map<int, CancelToken> _activeUploadTokens = {};
   Timer? _incomingTypingTimer;
   Timer? _outgoingTypingDebounce;
+  Timer? _outgoingTypingHeartbeat;
   bool _isCurrentlyTypingOut = false;
   int? _myPartnerId;
   String? _myName;
@@ -105,13 +109,57 @@ class ChatNotifier extends StateNotifier<ChatState> {
     _subscribeBus();
   }
 
+  /// Deterministically resolve whether a direct-chat message belongs to the
+  /// current user. Returns `null` ONLY when neither `isMe`, `author.id`, nor
+  /// `author.name` contains enough information (e.g. partial Odoo 18
+  /// `mail.record/insert` frame before `discuss.channel/new_message` arrives).
+  static bool? resolveDirectMessageIsMe(
+    ChatMessageModel msg, {
+    int? myPartnerId,
+    int? otherPartnerId,
+    String? myName,
+  }) {
+    if (msg.isMe != null) return msg.isMe!;
+    if (myPartnerId != null && myPartnerId > 0 && msg.author.id > 0) {
+      return msg.author.id == myPartnerId;
+    }
+    if (otherPartnerId != null && otherPartnerId > 0 && msg.author.id > 0) {
+      return msg.author.id != otherPartnerId;
+    }
+    final cleanMyName = myName?.trim().toLowerCase() ?? '';
+    final cleanAuthorName = msg.author.name.trim().toLowerCase();
+    if (cleanMyName.isNotEmpty &&
+        cleanAuthorName.isNotEmpty &&
+        cleanAuthorName != 'user') {
+      return cleanAuthorName == cleanMyName;
+    }
+    return null;
+  }
+
   Future<void> _hydrateIdentity() async {
     _myPartnerId = await _storage.getPartnerId();
     _myName = await _storage.getUserName();
   }
 
+  Future<void> _persistDiscoveredPartnerId(int partnerId) async {
+    if (partnerId <= 0 || _myPartnerId == partnerId) return;
+    _myPartnerId = partnerId;
+    await _storage.savePartnerId(partnerId);
+  }
+
   void _subscribeBus() {
     final bus = OdooBusService.instance;
+
+    _directReplySub?.cancel();
+    _directReplySub = NotificationService.onDirectReplySent.listen((msg) {
+      if (!mounted) return;
+      final activeChannelId = state.channel?.id;
+      if (activeChannelId == null || msg.channelId != activeChannelId) return;
+      if (msg.author.id > 0 && (_myPartnerId == null || _myPartnerId! <= 0)) {
+        unawaited(_persistDiscoveredPartnerId(msg.author.id));
+      }
+      addIncomingMessage(msg.copyWith(isMe: true, deliveryStatus: 'sent'));
+    });
 
     _msgSub?.cancel();
     _msgSub = bus.incomingMessages.listen((event) {
@@ -120,13 +168,35 @@ class ChatNotifier extends StateNotifier<ChatState> {
       if (activeChannelId == null || event.channelId != activeChannelId) {
         return; // Prevent cross-channel message leaks!
       }
-      final isMe =
-          event.message.isMe ??
-          (_myPartnerId != null &&
-              _myPartnerId! > 0 &&
-              event.message.author.id == _myPartnerId);
-      addIncomingMessage(event.message.copyWith(isMe: isMe));
-      if (!isMe && event.message.id > 0) {
+      final otherPartnerId = state.channel?.partnerId;
+      final resolvedIsMe = resolveDirectMessageIsMe(
+        event.message,
+        myPartnerId: _myPartnerId,
+        otherPartnerId: otherPartnerId,
+        myName: _myName,
+      );
+
+      // Learn & persist our own partnerId when a DM bus message proves it
+      if (resolvedIsMe == true &&
+          event.message.author.id > 0 &&
+          (_myPartnerId == null || _myPartnerId! <= 0)) {
+        unawaited(_persistDiscoveredPartnerId(event.message.author.id));
+      }
+
+      if (kDebugMode) {
+        debugPrint(
+          '[Chat] Bus msg id=${event.message.id} ch=${event.channelId} '
+          'author=${event.message.author.id}(${event.message.author.name}) '
+          'myPid=$_myPartnerId otherPid=$otherPartnerId -> isMe=$resolvedIsMe',
+        );
+      }
+
+      addIncomingMessage(
+        resolvedIsMe != null
+            ? event.message.copyWith(isMe: resolvedIsMe)
+            : event.message,
+      );
+      if (resolvedIsMe == false && event.message.id > 0) {
         unawaited(
           _discussService.markAsRead(
             channelId: activeChannelId,
@@ -146,7 +216,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
       _incomingTypingTimer?.cancel();
       setTyping(event.isTyping, partnerName: event.partnerName);
       if (event.isTyping) {
-        _incomingTypingTimer = Timer(const Duration(seconds: 5), () {
+        _incomingTypingTimer = Timer(const Duration(seconds: 8), () {
           if (mounted) setTyping(false);
         });
       }
@@ -182,17 +252,56 @@ class ChatNotifier extends StateNotifier<ChatState> {
     int? channelId,
     int knownUnreadCount = 0,
   }) async {
+    await StorageService.reloadForBackgroundIsolate();
     await _hydrateIdentity();
 
+    // Resolve missing partnerId (e.g. when launched from a notification payload
+    // that only included channel_id) from cached contacts before hitting Odoo.
+    var resolvedPartnerId = partnerId;
+    if ((resolvedPartnerId <= 0 ||
+            (_myPartnerId != null && resolvedPartnerId == _myPartnerId)) &&
+        channelId != null &&
+        channelId > 0) {
+      final cachedContacts = await _storage.getCachedContacts();
+      if (cachedContacts != null) {
+        for (final item in cachedContacts) {
+          if (item is Map) {
+            final cChId = int.tryParse(item['channel_id']?.toString() ?? '');
+            final cPid = int.tryParse(item['partner_id']?.toString() ?? '');
+            if (cChId == channelId &&
+                cPid != null &&
+                cPid > 0 &&
+                cPid != _myPartnerId) {
+              resolvedPartnerId = cPid;
+              break;
+            }
+          }
+        }
+      }
+    }
+
     // 1. Load cached messages immediately for instant offline-first rendering
-    final cached = await _storage.getCachedMessages(partnerId);
-    if (cached != null && cached.isNotEmpty) {
-      final cachedMsgs = cached
-          .whereType<Map>()
-          .map((m) => ChatMessageModel.fromJson(m.cast<String, dynamic>()))
-          .toList();
-      if (mounted) {
-        state = state.copyWith(messages: _sortMessages(cachedMsgs));
+    // and retain cached reply metadata in case `/api/chat/channel` omits `parent_id`.
+    final cachedReplyMetaById = <int, ChatMessageModel>{};
+    if (resolvedPartnerId > 0) {
+      final cached = await _storage.getCachedMessages(resolvedPartnerId);
+      if (cached != null && cached.isNotEmpty) {
+        final cachedMsgs = ChatMessageModel.hydrateReplyQuotes(
+          cached
+              .whereType<Map>()
+              .map((m) => ChatMessageModel.fromJson(m.cast<String, dynamic>()))
+              .toList(),
+        );
+        for (final cm in cachedMsgs) {
+          if (cm.id > 0 &&
+              (cm.replyToId != null ||
+                  (cm.replyToText != null && cm.replyToText!.isNotEmpty))) {
+            cachedReplyMetaById[cm.id] = cm;
+          }
+        }
+        if (mounted) {
+          state = state.copyWith(messages: _sortMessages(cachedMsgs));
+        }
       }
     }
 
@@ -205,7 +314,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
     }
 
     final response = await _chatApiService.createChannel(
-      partnerId: partnerId,
+      partnerId: resolvedPartnerId,
       channelId: channelId,
     );
 
@@ -213,11 +322,45 @@ class ChatNotifier extends StateNotifier<ChatState> {
 
     if (response.success && response.data != null) {
       final channel = response.data!.channel;
-      final normalized = _normalizeAndSortMessages(
-        channel.messages,
-        partnerId: partnerId,
-        seenId: channel.otherPartnerSeenMessageId,
-        fetchedId: channel.otherPartnerFetchedMessageId,
+      final effectivePartnerId =
+          channel.partnerId > 0 ? channel.partnerId : resolvedPartnerId;
+
+      // Auto-discover & persist our own partnerId from authoritative messages
+      if (_myPartnerId == null || _myPartnerId! <= 0) {
+        for (final m in channel.messages) {
+          if (m.author.id > 0 &&
+              (m.isMe == true ||
+                  (effectivePartnerId > 0 &&
+                      m.author.id != effectivePartnerId))) {
+            await _persistDiscoveredPartnerId(m.author.id);
+            break;
+          }
+        }
+      }
+
+      final mergedWithCachedReplies = channel.messages.map((m) {
+        final cachedMeta = cachedReplyMetaById[m.id];
+        if (cachedMeta == null) return m;
+        return m.copyWith(
+          replyToId: m.replyToId ?? cachedMeta.replyToId,
+          replyToText:
+              (m.replyToText != null && m.replyToText!.isNotEmpty)
+                  ? m.replyToText
+                  : cachedMeta.replyToText,
+          replyToAuthor:
+              (m.replyToAuthor != null && m.replyToAuthor!.isNotEmpty)
+                  ? m.replyToAuthor
+                  : cachedMeta.replyToAuthor,
+        );
+      }).toList();
+
+      final normalized = ChatMessageModel.hydrateReplyQuotes(
+        _normalizeAndSortMessages(
+          mergedWithCachedReplies,
+          partnerId: effectivePartnerId,
+          seenId: channel.otherPartnerSeenMessageId,
+          fetchedId: channel.otherPartnerFetchedMessageId,
+        ),
       );
 
       // Compute first unread message ID for unread separator banner
@@ -243,7 +386,9 @@ class ChatNotifier extends StateNotifier<ChatState> {
 
       state = state.copyWith(
         isLoading: false,
-        channel: channel,
+        channel: effectivePartnerId != channel.partnerId
+            ? channel.copyWith(partnerId: effectivePartnerId)
+            : channel,
         messages: visibleMessages,
         firstUnreadMessageId: firstUnreadId,
         clearFirstUnread: firstUnreadId == null,
@@ -267,9 +412,21 @@ class ChatNotifier extends StateNotifier<ChatState> {
         }
       }
 
-      await _storage.cacheMessages(
-        partnerId,
-        normalized.map((m) => m.toJson()).toList(),
+      if (effectivePartnerId > 0) {
+        await _storage.cacheMessages(
+          effectivePartnerId,
+          normalized.map((m) => m.toJson()).toList(),
+        );
+      }
+
+      // Enrich missing reply parent quotes from Odoo 18 standard
+      // `/discuss/channel/messages` in the background (non-blocking) when
+      // custom `/api/chat/channel` did not serialize `parent_id`.
+      unawaited(
+        _enrichReplyQuotesFromOdooDiscuss(
+          channelId: channel.id,
+          partnerId: effectivePartnerId,
+        ),
       );
     } else {
       state = state.copyWith(
@@ -277,6 +434,76 @@ class ChatNotifier extends StateNotifier<ChatState> {
         error: state.messages.isNotEmpty
             ? null
             : (response.message ?? 'Failed to connect to chat'),
+      );
+    }
+  }
+
+  /// Background enrichment using Odoo 18 native `/discuss/channel/messages` so
+  /// replies sent from Odoo Web Discuss or other devices always show their
+  /// quoted parent message even when custom `/api/chat/channel` omits `parent_id`.
+  Future<void> _enrichReplyQuotesFromOdooDiscuss({
+    required int channelId,
+    required int partnerId,
+  }) async {
+    if (channelId <= 0 || state.messages.isEmpty) return;
+    final res = await _discussService.fetchChannelMessages(
+      channelId: channelId,
+      limit: state.messages.length.clamp(30, 80),
+    );
+    if (!mounted || !res.success || res.data == null) return;
+    if (state.channel?.id != channelId) return;
+
+    final discussById = <int, ChatMessageModel>{
+      for (final m in res.data!)
+        if (m.id > 0 &&
+            (m.replyToId != null ||
+                (m.replyToText != null && m.replyToText!.isNotEmpty) ||
+                m.reactionDetails.isNotEmpty))
+          m.id: m,
+    };
+    if (discussById.isEmpty) return;
+
+    var changed = false;
+    final patched = state.messages.map((m) {
+      final d = discussById[m.id];
+      if (d == null) return m;
+      final nextReplyId = m.replyToId ?? d.replyToId;
+      final nextReplyText =
+          (m.replyToText != null && m.replyToText!.isNotEmpty)
+              ? m.replyToText
+              : d.replyToText;
+      final nextReplyAuthor =
+          (m.replyToAuthor != null && m.replyToAuthor!.isNotEmpty)
+              ? m.replyToAuthor
+              : d.replyToAuthor;
+      final needsReactionDetails =
+          d.reactionDetails.isNotEmpty &&
+          (m.reactionDetails.isEmpty ||
+              m.reactionDetails.values.any((r) => r.partnerIds.isEmpty));
+      if (nextReplyId != m.replyToId ||
+          nextReplyText != m.replyToText ||
+          nextReplyAuthor != m.replyToAuthor ||
+          needsReactionDetails) {
+        changed = true;
+        return m.copyWith(
+          replyToId: nextReplyId,
+          replyToText: nextReplyText,
+          replyToAuthor: nextReplyAuthor,
+          reactionDetails: needsReactionDetails ? d.reactionDetails : null,
+        );
+      }
+      return m;
+    }).toList();
+
+    if (!changed) return;
+    final hydrated = ChatMessageModel.hydrateReplyQuotes(patched);
+    state = state.copyWith(messages: hydrated);
+    if (partnerId > 0) {
+      unawaited(
+        _storage.cacheMessages(
+          partnerId,
+          hydrated.map((m) => m.toJson()).toList(),
+        ),
       );
     }
   }
@@ -328,7 +555,9 @@ class ChatNotifier extends StateNotifier<ChatState> {
           )
           .toList();
 
-      final merged = _sortMessages([...uniqueOlder, ...state.messages]);
+      final merged = ChatMessageModel.hydrateReplyQuotes(
+        _sortMessages([...uniqueOlder, ...state.messages]),
+      );
       state = state.copyWith(
         isLoadingMore: false,
         hasMoreHistory: fetched.length >= 30,
@@ -341,20 +570,83 @@ class ChatNotifier extends StateNotifier<ChatState> {
 
   /// Append an incoming real-time message while avoiding duplicates and reconciling optimistic echoes.
   void addIncomingMessage(ChatMessageModel msg) {
-    // 1. Exact ID match -> update in place (never duplicate)
-    final existingIdx = state.messages.indexWhere((m) => m.id == msg.id);
+    final otherPartnerId = state.channel?.partnerId;
+    final resolvedIncomingIsMe = resolveDirectMessageIsMe(
+      msg,
+      myPartnerId: _myPartnerId,
+      otherPartnerId: otherPartnerId,
+      myName: _myName,
+    );
+    final normalizedMsg = resolvedIncomingIsMe != null && msg.isMe == null
+        ? msg.copyWith(isMe: resolvedIncomingIsMe)
+        : msg;
+
+    // 1. Exact ID match -> merge richer metadata (author, isMe, attachments,
+    // reactions) in place so partial Odoo 18 `mail.record/insert` frames get
+    // upgraded when `discuss.channel/new_message` or Quick Reply arrives.
+    final existingIdx = state.messages.indexWhere(
+      (m) => m.id == normalizedMsg.id,
+    );
     if (existingIdx != -1) {
+      final existing = state.messages[existingIdx];
       final updated = List<ChatMessageModel>.from(state.messages);
-      updated[existingIdx] = updated[existingIdx].copyWith(
-        body: msg.body.isNotEmpty ? msg.body : updated[existingIdx].body,
-        attachments: msg.attachments.isNotEmpty
-            ? msg.attachments
-            : updated[existingIdx].attachments,
-        deliveryStatus: updated[existingIdx].deliveryStatus == 'sending'
+
+      final upgradedAuthor =
+          (existing.author.id <= 0 && normalizedMsg.author.id > 0) ||
+                  (existing.author.name == 'User' &&
+                      normalizedMsg.author.name.isNotEmpty &&
+                      normalizedMsg.author.name != 'User')
+              ? normalizedMsg.author
+              : existing.author;
+
+      bool? upgradedIsMe;
+      if (existing.isMe == true || normalizedMsg.isMe == true) {
+        upgradedIsMe = true;
+      } else if (existing.author.id <= 0 && upgradedAuthor.id > 0) {
+        upgradedIsMe = resolveDirectMessageIsMe(
+          existing.copyWith(author: upgradedAuthor),
+          myPartnerId: _myPartnerId,
+          otherPartnerId: otherPartnerId,
+          myName: _myName,
+        );
+      } else {
+        upgradedIsMe = existing.isMe ?? normalizedMsg.isMe;
+      }
+
+      updated[existingIdx] = existing.copyWith(
+        body: normalizedMsg.body.isNotEmpty ? normalizedMsg.body : existing.body,
+        author: upgradedAuthor,
+        isMe: upgradedIsMe,
+        replyToId: existing.replyToId ?? normalizedMsg.replyToId,
+        replyToText:
+            (existing.replyToText != null && existing.replyToText!.isNotEmpty)
+                ? existing.replyToText
+                : normalizedMsg.replyToText,
+        replyToAuthor:
+            (existing.replyToAuthor != null &&
+                    existing.replyToAuthor!.isNotEmpty)
+                ? existing.replyToAuthor
+                : normalizedMsg.replyToAuthor,
+        attachments: normalizedMsg.attachments.isNotEmpty
+            ? normalizedMsg.attachments
+            : existing.attachments,
+        reactionDetails: normalizedMsg.reactionDetails.isNotEmpty
+            ? normalizedMsg.reactionDetails
+            : existing.reactionDetails,
+        deliveryStatus: existing.deliveryStatus == 'sending'
             ? 'sent'
-            : updated[existingIdx].deliveryStatus,
+            : existing.deliveryStatus,
       );
-      state = state.copyWith(messages: updated);
+      final hydratedExisting = ChatMessageModel.hydrateReplyQuotes(updated);
+      state = state.copyWith(messages: hydratedExisting);
+      if (state.channel != null && state.channel!.partnerId > 0) {
+        unawaited(
+          _storage.cacheMessages(
+            state.channel!.partnerId,
+            hydratedExisting.map((m) => m.toJson()).toList(),
+          ),
+        );
+      }
       return;
     }
 
@@ -363,33 +655,33 @@ class ChatNotifier extends StateNotifier<ChatState> {
       (m) =>
           m.id < 0 &&
           m.isMe == true &&
-          m.cleanBody == msg.cleanBody &&
-          m.attachments.length == msg.attachments.length,
+          m.cleanBody == normalizedMsg.cleanBody &&
+          m.attachments.length == normalizedMsg.attachments.length,
     );
 
     List<ChatMessageModel> updated;
     if (optimisticIdx != -1) {
       final opt = state.messages[optimisticIdx];
       updated = List<ChatMessageModel>.from(state.messages);
-      updated[optimisticIdx] = msg.copyWith(
+      updated[optimisticIdx] = normalizedMsg.copyWith(
         isMe: true,
         deliveryStatus: 'sent',
-        replyToText: msg.replyToText ?? opt.replyToText,
-        replyToAuthor: msg.replyToAuthor ?? opt.replyToAuthor,
-        replyToId: msg.replyToId ?? opt.replyToId,
-        attachments: msg.attachments.isNotEmpty
-            ? msg.attachments
+        replyToText: normalizedMsg.replyToText ?? opt.replyToText,
+        replyToAuthor: normalizedMsg.replyToAuthor ?? opt.replyToAuthor,
+        replyToId: normalizedMsg.replyToId ?? opt.replyToId,
+        attachments: normalizedMsg.attachments.isNotEmpty
+            ? normalizedMsg.attachments
             : opt.attachments,
         clearUploadProgress: true,
       );
     } else {
-      updated = [...state.messages, msg];
+      updated = [...state.messages, normalizedMsg];
     }
 
-    updated = _sortMessages(updated);
+    updated = ChatMessageModel.hydrateReplyQuotes(_sortMessages(updated));
     state = state.copyWith(messages: updated, isPartnerTyping: false);
 
-    if (state.channel != null) {
+    if (state.channel != null && state.channel!.partnerId > 0) {
       unawaited(
         _storage.cacheMessages(
           state.channel!.partnerId,
@@ -406,7 +698,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
     );
   }
 
-  /// Debounced outgoing typing notification to Odoo 18 Discuss.
+  /// Debounced outgoing typing notification with periodic heartbeat for Odoo 18 Discuss.
   void onUserTypingChanged(bool hasText) {
     final chId = state.channel?.id;
     if (chId == null || chId <= 0) return;
@@ -414,11 +706,23 @@ class ChatNotifier extends StateNotifier<ChatState> {
     if (hasText && !_isCurrentlyTypingOut) {
       _isCurrentlyTypingOut = true;
       unawaited(_discussService.notifyTyping(channelId: chId, isTyping: true));
+      _outgoingTypingHeartbeat?.cancel();
+      _outgoingTypingHeartbeat = Timer.periodic(const Duration(seconds: 4), (_) {
+        if (_isCurrentlyTypingOut && state.channel != null) {
+          unawaited(
+            _discussService.notifyTyping(
+              channelId: state.channel!.id,
+              isTyping: true,
+            ),
+          );
+        }
+      });
     }
 
     _outgoingTypingDebounce?.cancel();
     if (hasText) {
       _outgoingTypingDebounce = Timer(const Duration(seconds: 4), () {
+        _outgoingTypingHeartbeat?.cancel();
         if (_isCurrentlyTypingOut && state.channel != null) {
           _isCurrentlyTypingOut = false;
           unawaited(
@@ -430,6 +734,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
         }
       });
     } else if (_isCurrentlyTypingOut) {
+      _outgoingTypingHeartbeat?.cancel();
       _isCurrentlyTypingOut = false;
       unawaited(_discussService.notifyTyping(channelId: chId, isTyping: false));
     }
@@ -881,48 +1186,33 @@ class ChatNotifier extends StateNotifier<ChatState> {
   }
 
   void _applyBusReaction(OdooReactionEvent event) {
+    final activeChannelId = state.channel?.id;
+    if (event.channelId != null &&
+        event.channelId! > 0 &&
+        activeChannelId != null &&
+        event.channelId != activeChannelId) {
+      return; // Prevent cross-channel reaction leaks
+    }
+
     final idx = state.messages.indexWhere((m) => m.id == event.messageId);
     if (idx == -1) return;
-    final m = state.messages[idx];
-    final details = Map<String, MessageReactionDetail>.from(m.reactionDetails);
-
-    if (event.isRemove || (event.count != null && event.count! <= 0)) {
-      if (event.count != null && event.count! <= 0) {
-        details.remove(event.emoji);
-      } else if (details.containsKey(event.emoji)) {
-        final cur = details[event.emoji]!;
-        final nextCount = (cur.count - 1).clamp(0, 9999);
-        if (nextCount <= 0) {
-          details.remove(event.emoji);
-        } else {
-          final pIds = List<int>.from(cur.partnerIds);
-          if (event.partnerId != null) pIds.remove(event.partnerId);
-          details[event.emoji] = cur.copyWith(
-            count: nextCount,
-            partnerIds: pIds,
-          );
-        }
-      }
-    } else {
-      final cur = details[event.emoji];
-      final pIds = List<int>.from(cur?.partnerIds ?? const []);
-      final pNames = List<String>.from(cur?.partnerNames ?? const []);
-      if (event.partnerId != null && !pIds.contains(event.partnerId)) {
-        pIds.add(event.partnerId!);
-        if (event.partnerName != null) pNames.add(event.partnerName!);
-      }
-      details[event.emoji] = MessageReactionDetail(
-        emoji: event.emoji,
-        count: event.count ?? ((cur?.count ?? 0) + 1),
-        partnerIds: pIds,
-        partnerNames: pNames,
-      );
-    }
 
     _updateMessageById(
       event.messageId,
-      (msg) => msg.copyWith(reactionDetails: details),
+      (msg) => ReactionRepository.applyRealtimeReactionEvent(
+        message: msg,
+        event: event,
+      ),
     );
+
+    if (state.channel != null && state.channel!.partnerId > 0) {
+      unawaited(
+        _storage.cacheMessages(
+          state.channel!.partnerId,
+          state.messages.map((m) => m.toJson()).toList(),
+        ),
+      );
+    }
   }
 
   void _applyBusMessageUpdate(OdooMessageUpdateEvent event) {
@@ -1026,12 +1316,14 @@ class ChatNotifier extends StateNotifier<ChatState> {
     }
     _activeUploadTokens.clear();
     _msgSub?.cancel();
+    _directReplySub?.cancel();
     _typingSub?.cancel();
     _reactionSub?.cancel();
     _receiptSub?.cancel();
     _updateSub?.cancel();
     _incomingTypingTimer?.cancel();
     _outgoingTypingDebounce?.cancel();
+    _outgoingTypingHeartbeat?.cancel();
     super.dispose();
   }
 }

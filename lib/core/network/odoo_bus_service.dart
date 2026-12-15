@@ -57,13 +57,15 @@ class OdooTypingEvent {
   });
 }
 
-/// Real-time emoji reaction update from Odoo Bus
+/// Real-time emoji reaction update from Odoo Bus / WebSocket.
 class OdooReactionEvent {
   final int messageId;
   final int? channelId;
   final String emoji;
   final int? partnerId;
   final String? partnerName;
+  final List<int> partnerIds;
+  final List<String> partnerNames;
   final int? count;
   final bool isRemove;
 
@@ -73,6 +75,8 @@ class OdooReactionEvent {
     required this.emoji,
     this.partnerId,
     this.partnerName,
+    this.partnerIds = const [],
+    this.partnerNames = const [],
     this.count,
     this.isRemove = false,
   });
@@ -447,6 +451,10 @@ class OdooBusService {
     final type = map['type'] as String? ?? '';
     final payload = map['payload'];
 
+    if (kDebugMode && type.isNotEmpty) {
+      debugPrint('[BUS] Frame type=$type');
+    }
+
     // 1. WebRTC Peer Notification
     if (type == 'discuss.channel.rtc.session/peer_notification') {
       if (payload is Map) {
@@ -519,13 +527,36 @@ class OdooBusService {
       return;
     }
 
-    // 8. Message Reactions
-    if (type == 'mail.message/reaction' ||
+    // 8. Message Reactions (custom `message_reaction` + standard Odoo Discuss events)
+    if (type == 'message_reaction' ||
+        type == 'mail.message/reaction' ||
         type == 'mail.message/toggle_reaction') {
       if (payload is Map) {
         _handleReactionPayload(payload.cast<String, dynamic>());
+      } else {
+        // Support flat WebSocket envelopes where fields sit directly at top level:
+        // { "type": "message_reaction", "message_id": 125, "channel_id": 3, "partner_id": 7, "content": "👍", "action": "add" }
+        _handleReactionPayload(map);
       }
       return;
+    }
+
+    // 8b. Custom `chat_message` bus frames that wrap reaction events
+    if (type == 'chat_message' && payload is Map) {
+      final chatPayload = payload.cast<String, dynamic>();
+      final innerType =
+          (chatPayload['type'] ?? chatPayload['event'] ?? '')
+              .toString()
+              .toLowerCase();
+      if (innerType == 'message_reaction' ||
+          innerType == 'reaction' ||
+          (chatPayload.containsKey('message_id') &&
+              (chatPayload.containsKey('content') ||
+                  chatPayload.containsKey('emoji')) &&
+              chatPayload.containsKey('action'))) {
+        _handleReactionPayload(chatPayload);
+        return;
+      }
     }
 
     // 9. Message Delete / Update
@@ -559,14 +590,44 @@ class OdooBusService {
         (data['message'] is Map ? [data['message']] : null);
 
     if (rawMessages is List) {
+      final messagesById = _indexById(rawMessages);
+      // In Odoo 18 `discuss.channel/new_message`, `data["mail.message"]` often
+      // includes BOTH the new reply message AND the older parent message it
+      // quotes. Track referenced parent IDs so we attach parent info to the
+      // reply instead of emitting the old parent as a duplicate new message.
+      final explicitNewId = _parseInt(payload['message_id']);
+      final referencedParentIds = <int>{};
+      for (final raw in rawMessages) {
+        if (raw is! Map) continue;
+        final rawParent =
+            raw['parentMessage'] ?? raw['parent_message'] ?? raw['parent_id'];
+        final pid = rawParent is Map
+            ? _parseInt(rawParent['id'])
+            : (rawParent is List && rawParent.isNotEmpty
+                  ? _parseInt(rawParent.first)
+                  : _parseInt(rawParent));
+        if (pid > 0) referencedParentIds.add(pid);
+      }
+
       for (final raw in rawMessages) {
         if (raw is! Map) continue;
         final msgMap = raw.cast<String, dynamic>();
+        final msgId = _parseInt(msgMap['id']);
+        if (msgId <= 0) continue;
+
+        // Skip Store helper parent records when an explicit new message exists
+        if (referencedParentIds.contains(msgId) &&
+            msgId != explicitNewId &&
+            rawMessages.length > 1) {
+          continue;
+        }
+
         final msg = _parseStoreMessage(
           msgMap,
           fallbackChannelId: fallbackChannelId,
           partnersById: partnersById,
           attachmentsById: attachmentsById,
+          messagesById: messagesById,
         );
         if (msg != null && (msg.channelId ?? fallbackChannelId) > 0) {
           _chatMessageController.add(
@@ -580,9 +641,204 @@ class OdooBusService {
     }
   }
 
+  /// Parse composite Odoo 18 `MessageReactions` IDs of the form `"<messageId>_<emoji>"`.
+  ({int messageId, String emoji}) _parseReactionRecordIdentity(
+    Map<String, dynamic> map, {
+    int fallbackMessageId = 0,
+  }) {
+    final rawMsg = map['message'] ?? map['message_id'];
+    var msgId = rawMsg is Map
+        ? _parseInt(rawMsg['id'])
+        : (rawMsg is List && rawMsg.isNotEmpty
+              ? _parseInt(rawMsg.first)
+              : _parseInt(rawMsg));
+    var content = (map['content'] ?? map['emoji'] ?? '').toString().trim();
+
+    if ((msgId <= 0 || content.isEmpty) && map['id'] is String) {
+      final rawId = map['id'] as String;
+      final sep = rawId.indexOf('_');
+      if (sep > 0) {
+        if (msgId <= 0) {
+          msgId = int.tryParse(rawId.substring(0, sep)) ?? 0;
+        }
+        if (content.isEmpty && sep + 1 < rawId.length) {
+          content = rawId.substring(sep + 1).trim();
+        }
+      }
+    }
+
+    if (msgId <= 0 && fallbackMessageId > 0) {
+      msgId = fallbackMessageId;
+    }
+
+    return (messageId: msgId, emoji: content);
+  }
+
+  /// Emit an [OdooReactionEvent] from an Odoo 18 Store reaction record
+  /// (`MessageReactions`, `mail.message.reaction`, or inline `mail.message.reactions`).
+  /// Returns `true` if a valid reaction event was emitted.
+  bool _emitStoreReactionMap(
+    Map<String, dynamic> map, {
+    required Map<int, Map<String, dynamic>> partnersById,
+    required Map<int, Map<String, dynamic>> messagesById,
+    int fallbackMessageId = 0,
+    int? fallbackChannelId,
+  }) {
+    final idInfo = _parseReactionRecordIdentity(
+      map,
+      fallbackMessageId: fallbackMessageId,
+    );
+    final msgId = idInfo.messageId;
+    final content = idInfo.emoji;
+    if (msgId <= 0 || content.isEmpty) return false;
+
+    final count = _parseNullableInt(map['count']);
+    final msgRec = messagesById[msgId];
+    final thread = msgRec?['thread'];
+    final chId = _parseNullableInt(
+      map['channel_id'] ??
+          msgRec?['res_id'] ??
+          msgRec?['channel_id'] ??
+          (thread is Map ? thread['id'] : null) ??
+          fallbackChannelId,
+    );
+
+    final addedPartnerIds = <int>[];
+    final addedPartnerNames = <String>[];
+    final deletedPartnerIds = <int>[];
+
+    void collectPersona(dynamic p, List<int> idsOut, List<String>? namesOut) {
+      if (p is Map) {
+        final pid = _parseInt(p['id'] ?? p['partner_id']);
+        if (pid > 0 && !idsOut.contains(pid)) idsOut.add(pid);
+        if (namesOut != null) {
+          final name =
+              (p['name'] ?? partnersById[pid]?['name'])?.toString().trim() ??
+              '';
+          if (name.isNotEmpty && !namesOut.contains(name)) {
+            namesOut.add(name);
+          }
+        }
+      } else {
+        final pid = _parseInt(p);
+        if (pid > 0 && !idsOut.contains(pid)) {
+          idsOut.add(pid);
+          if (namesOut != null) {
+            final name = partnersById[pid]?['name']?.toString().trim() ?? '';
+            if (name.isNotEmpty && !namesOut.contains(name)) {
+              namesOut.add(name);
+            }
+          }
+        }
+      }
+    }
+
+    void collectPersonaField(dynamic rawField) {
+      if (rawField is! List) return;
+      for (final item in rawField) {
+        if (item is List && item.length >= 2 && item[0] is String) {
+          final cmd = (item[0] as String).toUpperCase();
+          final targets = item[1] is List ? item[1] as List : [item[1]];
+          if (cmd == 'DELETE' || cmd == 'REMOVE') {
+            for (final t in targets) {
+              collectPersona(t, deletedPartnerIds, null);
+            }
+          } else if (cmd == 'ADD' ||
+              cmd == 'INSERT' ||
+              cmd == 'INSERT-AND-REPLACE') {
+            for (final t in targets) {
+              collectPersona(t, addedPartnerIds, addedPartnerNames);
+            }
+          }
+        } else {
+          collectPersona(item, addedPartnerIds, addedPartnerNames);
+        }
+      }
+    }
+
+    // Odoo 18 uses `personas` (18.0) and/or `partner_ids` (18.x/19) / `partners`
+    collectPersonaField(map['personas']);
+    collectPersonaField(map['partner_ids']);
+    collectPersonaField(map['partners']);
+
+    final singlePid = _parseNullableInt(map['partner_id']);
+    if (singlePid != null &&
+        singlePid > 0 &&
+        !addedPartnerIds.contains(singlePid) &&
+        !deletedPartnerIds.contains(singlePid)) {
+      addedPartnerIds.add(singlePid);
+    }
+
+    if (deletedPartnerIds.isNotEmpty && addedPartnerIds.isEmpty) {
+      for (final delPid in deletedPartnerIds) {
+        if (kDebugMode) {
+          debugPrint(
+            '[BUS] Reaction (Store remove) -> msg=$msgId ch=$chId partner=$delPid emoji=$content count=$count',
+          );
+        }
+        _reactionController.add(
+          OdooReactionEvent(
+            messageId: msgId,
+            channelId: chId,
+            emoji: content,
+            partnerId: delPid,
+            count: count,
+            isRemove: true,
+          ),
+        );
+      }
+      return true;
+    }
+
+    final isRemove = count != null && count <= 0;
+    if (kDebugMode) {
+      debugPrint(
+        '[BUS] Reaction (Store) -> msg=$msgId ch=$chId emoji=$content count=$count added=$addedPartnerIds isRemove=$isRemove',
+      );
+    }
+    _reactionController.add(
+      OdooReactionEvent(
+        messageId: msgId,
+        channelId: chId,
+        emoji: content,
+        partnerId: singlePid ??
+            (addedPartnerIds.length == 1 ? addedPartnerIds.first : null),
+        partnerName: addedPartnerNames.length == 1
+            ? addedPartnerNames.first
+            : map['partner_name']?.toString(),
+        partnerIds: addedPartnerIds,
+        partnerNames: addedPartnerNames,
+        count: count,
+        isRemove: isRemove,
+      ),
+    );
+    return true;
+  }
+
+  List<Map<String, dynamic>> _extractListOfMaps(dynamic raw) {
+    if (raw is List) {
+      return raw
+          .whereType<Map>()
+          .map((e) => e.cast<String, dynamic>())
+          .toList();
+    }
+    if (raw is Map) {
+      return [raw.cast<String, dynamic>()];
+    }
+    return const [];
+  }
+
   void _handleRecordInsertPayload(Map<String, dynamic> payload) {
+    final data = payload['data'] is Map
+        ? (payload['data'] as Map).cast<String, dynamic>()
+        : payload;
+
+    if (kDebugMode) {
+      debugPrint('[BUS] mail.record/insert keys=${data.keys.toList()}');
+    }
+
     // 1. WebRTC RTC sessions inside Odoo 18 Store insert
-    final channels = payload['discuss.channel'] as List?;
+    final channels = data['discuss.channel'] as List?;
     if (channels != null) {
       for (final ch in channels) {
         if (ch is Map && ch['rtcSessions'] != null) {
@@ -590,7 +846,7 @@ class OdooBusService {
         }
       }
     }
-    final rtcSessions = payload['discuss.channel.rtc.session'] as List?;
+    final rtcSessions = data['discuss.channel.rtc.session'] as List?;
     if (rtcSessions != null && rtcSessions.isNotEmpty) {
       for (final s in rtcSessions) {
         if (s is Map && s['channelId'] != null) {
@@ -604,7 +860,7 @@ class OdooBusService {
     }
 
     // 2. Partner presence updates inside `res.partner`
-    final partners = payload['res.partner'] as List?;
+    final partners = data['res.partner'] as List?;
     if (partners != null) {
       for (final p in partners) {
         if (p is Map && p['im_status'] is String) {
@@ -621,14 +877,17 @@ class OdooBusService {
       }
     }
 
-    // 3. Read receipts inside `discuss.channel.member`
-    final members = payload['discuss.channel.member'] as List?;
+    // 3. Read receipts & typing status inside `discuss.channel.member`
+    final members = data['discuss.channel.member'] as List?;
     if (members != null) {
+      final partnersById = _indexById(data['res.partner']);
       for (final m in members) {
         if (m is Map) {
           final map = m.cast<String, dynamic>();
           final chId = _parseInt(
-            map['thread'] is Map ? map['thread']['id'] : map['channel_id'],
+            map['thread'] is Map
+                ? map['thread']['id']
+                : (map['channel_id'] ?? map['thread_id']),
           );
           final pId = _parseInt(
             map['persona'] is Map ? map['persona']['id'] : map['partner_id'],
@@ -645,26 +904,22 @@ class OdooBusService {
               ),
             );
           }
-        }
-      }
-    }
-
-    // 4. Reactions inside `mail.message.reaction`
-    final reactions = payload['mail.message.reaction'] as List?;
-    if (reactions != null) {
-      for (final r in reactions) {
-        if (r is Map) {
-          final map = r.cast<String, dynamic>();
-          final msgId = _parseInt(map['message']);
-          final content = map['content']?.toString() ?? '';
-          final count = _parseNullableInt(map['count']);
-          if (msgId > 0 && content.isNotEmpty) {
-            _reactionController.add(
-              OdooReactionEvent(
-                messageId: msgId,
-                emoji: content,
-                count: count,
-                isRemove: count != null && count <= 0,
+          if (chId > 0 &&
+              (map.containsKey('isTyping') || map.containsKey('is_typing'))) {
+            final isTypingVal =
+                (map['isTyping'] ?? map['is_typing']) == true;
+            final partnerName =
+                (partnersById[pId]?['name'] ??
+                        (map['persona'] is Map ? map['persona']['name'] : null) ??
+                        map['name'] ??
+                        'Someone')
+                    .toString();
+            _typingController.add(
+              OdooTypingEvent(
+                channelId: chId,
+                partnerId: pId,
+                partnerName: partnerName,
+                isTyping: isTypingVal,
               ),
             );
           }
@@ -672,21 +927,155 @@ class OdooBusService {
       }
     }
 
+    // 4. Reactions inside Odoo 18 Store (`MessageReactions` — primary Odoo 18.0
+    // model name, plus `mail.message.reaction` & `message_reactions`).
+    // Supports flat persona/partner_ids lists and Store tuples `["ADD", [...]]` / `["DELETE", [...]]`.
+    final partnersById = _indexById(data['res.partner']);
+    final messagesById = _indexById(data['mail.message']);
+    final handledStoreReactions = <String>{};
+
+    final storeReactionRecords = <Map<String, dynamic>>[
+      ..._extractListOfMaps(data['MessageReactions']),
+      ..._extractListOfMaps(data['mail.message.reaction']),
+      ..._extractListOfMaps(data['message_reactions']),
+    ];
+
+    for (final map in storeReactionRecords) {
+      final emitted = _emitStoreReactionMap(
+        map,
+        partnersById: partnersById,
+        messagesById: messagesById,
+      );
+      if (emitted) {
+        final idInfo = _parseReactionRecordIdentity(map);
+        if (idInfo.messageId > 0 && idInfo.emoji.isNotEmpty) {
+          handledStoreReactions.add('${idInfo.messageId}:${idInfo.emoji}');
+        }
+      }
+    }
+
     // 5. Message updates / inserts inside `mail.message`
-    final mailMessages = payload['mail.message'] as List?;
+    final mailMessages = data['mail.message'] as List?;
     if (mailMessages != null && mailMessages.isNotEmpty) {
-      final partnersById = _indexById(payload['res.partner']);
-      final attachmentsById = _indexById(payload['ir.attachment']);
+      final attachmentsById = _indexById(data['ir.attachment']);
+      final referencedParentIds = <int>{};
+      for (final raw in mailMessages) {
+        if (raw is! Map) continue;
+        final rawParent =
+            raw['parentMessage'] ?? raw['parent_message'] ?? raw['parent_id'];
+        final pid = rawParent is Map
+            ? _parseInt(rawParent['id'])
+            : (rawParent is List && rawParent.isNotEmpty
+                  ? _parseInt(rawParent.first)
+                  : _parseInt(rawParent));
+        if (pid > 0) referencedParentIds.add(pid);
+      }
       for (final raw in mailMessages) {
         if (raw is! Map) continue;
         final msgMap = raw.cast<String, dynamic>();
         final msgId = _parseInt(msgMap['id']);
         if (msgId <= 0) continue;
+        if (referencedParentIds.contains(msgId) && mailMessages.length > 1) {
+          continue;
+        }
 
         final hasBody = msgMap.containsKey('body');
         final hasPin = msgMap.containsKey('pinned_at');
         final hasStar = msgMap.containsKey('starred');
         final hasDate = msgMap.containsKey('date');
+        final hasReactions = msgMap.containsKey('reactions');
+
+        // Handle Odoo 18 `mail.message` Store reaction tuples:
+        // - `["DELETE", [{"content": "👍", "message": 125}]]` (or `"125_👍"`)
+        // - `["ADD", [{"content": "👍", "count": 1, "message": 125, "personas": [...]}]]`
+        // - Direct reaction list `[{"content": "👍", "count": 1, ...}]`
+        if (hasReactions && msgMap['reactions'] is List) {
+          final chId = _parseNullableInt(
+            msgMap['res_id'] ??
+                msgMap['channel_id'] ??
+                (msgMap['thread'] is Map ? msgMap['thread']['id'] : null),
+          );
+          for (final entry in msgMap['reactions'] as List) {
+            if (entry is List && entry.length >= 2 && entry[0] is String) {
+              final cmd = (entry[0] as String).toUpperCase();
+              final targets = entry[1] is List ? entry[1] as List : [entry[1]];
+              if (cmd == 'DELETE' || cmd == 'REMOVE') {
+                for (final t in targets) {
+                  String emoji = '';
+                  if (t is Map) {
+                    emoji = _parseReactionRecordIdentity(
+                      t.cast<String, dynamic>(),
+                      fallbackMessageId: msgId,
+                    ).emoji;
+                  } else if (t is String) {
+                    final sep = t.indexOf('_');
+                    emoji = (sep > 0 && sep + 1 < t.length)
+                        ? t.substring(sep + 1).trim()
+                        : t.trim();
+                  }
+                  if (emoji.isNotEmpty) {
+                    if (kDebugMode) {
+                      debugPrint(
+                        '[BUS] Reaction (mail.message DELETE) -> msg=$msgId ch=$chId emoji=$emoji',
+                      );
+                    }
+                    _reactionController.add(
+                      OdooReactionEvent(
+                        messageId: msgId,
+                        channelId: chId,
+                        emoji: emoji,
+                        count: 0,
+                        isRemove: true,
+                      ),
+                    );
+                  }
+                }
+              } else if (cmd == 'ADD' ||
+                  cmd == 'INSERT' ||
+                  cmd == 'INSERT-AND-REPLACE') {
+                for (final t in targets) {
+                  if (t is Map) {
+                    final tMap = t.cast<String, dynamic>();
+                    final idInfo = _parseReactionRecordIdentity(
+                      tMap,
+                      fallbackMessageId: msgId,
+                    );
+                    final key = '${idInfo.messageId}:${idInfo.emoji}';
+                    if (idInfo.emoji.isNotEmpty &&
+                        !handledStoreReactions.contains(key)) {
+                      _emitStoreReactionMap(
+                        tMap,
+                        partnersById: partnersById,
+                        messagesById: messagesById,
+                        fallbackMessageId: msgId,
+                        fallbackChannelId: chId,
+                      );
+                      handledStoreReactions.add(key);
+                    }
+                  }
+                }
+              }
+            } else if (entry is Map) {
+              final eMap = entry.cast<String, dynamic>();
+              final idInfo = _parseReactionRecordIdentity(
+                eMap,
+                fallbackMessageId: msgId,
+              );
+              final key = '${idInfo.messageId}:${idInfo.emoji}';
+              if (idInfo.emoji.isNotEmpty &&
+                  !handledStoreReactions.contains(key)) {
+                _emitStoreReactionMap(
+                  eMap,
+                  partnersById: partnersById,
+                  messagesById: messagesById,
+                  fallbackMessageId: msgId,
+                  fallbackChannelId: chId,
+                );
+                handledStoreReactions.add(key);
+              }
+            }
+          }
+        }
 
         if (!hasDate && (hasBody || hasPin || hasStar)) {
           final newBody = msgMap['body'] as String?;
@@ -705,12 +1094,13 @@ class OdooBusService {
               isStarred: hasStar ? (msgMap['starred'] == true) : null,
             ),
           );
-        } else {
+        } else if (hasDate || hasBody) {
           final msg = _parseStoreMessage(
             msgMap,
             fallbackChannelId: _parseInt(msgMap['res_id'] ?? msgMap['channel_id']),
             partnersById: partnersById,
             attachmentsById: attachmentsById,
+            messagesById: messagesById,
           );
           if (msg != null && (msg.channelId ?? 0) > 0) {
             _chatMessageController.add(
@@ -723,35 +1113,118 @@ class OdooBusService {
   }
 
   void _handleTypingPayload(Map<String, dynamic> payload) {
-    final channelId = _parseInt(
-      payload['channel_id'] ??
-          payload['thread_id'] ??
-          (payload['channel'] is Map ? payload['channel']['id'] : null),
-    );
+    // Support Odoo 18 normalized Store payload:
+    // { "isTyping": true, "data": { "discuss.channel.member": [{ "persona": {"id": 3}, "thread": {"id": 4} }], "res.partner": [{"id": 3, "name": "Admin"}] } }
+    // as well as Odoo 18 direct member payload:
+    // { "isTyping": true, "persona": {"id": 3}, "thread": {"id": 4} }
+    // and legacy Odoo 16/17 payload:
+    // { "channel_id": 4, "partner_id": 3, "partner_name": "Admin", "is_typing": true }
+    final data = payload['data'] is Map
+        ? (payload['data'] as Map).cast<String, dynamic>()
+        : const <String, dynamic>{};
+    final partnersById = _indexById(data['res.partner'] ?? payload['res.partner']);
+
+    final rawIsTyping = payload['is_typing'] ?? payload['isTyping'];
+    final defaultIsTyping = rawIsTyping is bool ? rawIsTyping : true;
+
+    final storeMembers = data['discuss.channel.member'] ??
+        payload['discuss.channel.member'];
+    if (storeMembers is List && storeMembers.isNotEmpty) {
+      for (final item in storeMembers) {
+        if (item is! Map) continue;
+        final member = item.cast<String, dynamic>();
+        final thread = member['thread'] is Map
+            ? (member['thread'] as Map).cast<String, dynamic>()
+            : null;
+        final persona = member['persona'] is Map
+            ? (member['persona'] as Map).cast<String, dynamic>()
+            : null;
+
+        final channelId = _parseInt(
+          thread?['id'] ??
+              member['channel_id'] ??
+              member['thread_id'] ??
+              payload['channel_id'] ??
+              payload['thread_id'],
+        );
+        final partnerId = _parseInt(
+          persona?['id'] ?? member['partner_id'] ?? payload['partner_id'],
+        );
+        final partnerName =
+            (partnersById[partnerId]?['name'] ??
+                    persona?['name'] ??
+                    member['partner_name'] ??
+                    payload['partner_name'] ??
+                    member['name'] ??
+                    'Someone')
+                .toString();
+        final itemIsTyping = member['is_typing'] ?? member['isTyping'];
+        final isTyping = itemIsTyping is bool ? itemIsTyping : defaultIsTyping;
+
+        if (channelId > 0) {
+          if (kDebugMode) {
+            debugPrint(
+              '[BUS] Typing (Store) -> channel=$channelId partner=$partnerId ($partnerName) isTyping=$isTyping',
+            );
+          }
+          _typingController.add(
+            OdooTypingEvent(
+              channelId: channelId,
+              partnerId: partnerId,
+              partnerName: partnerName,
+              isTyping: isTyping,
+            ),
+          );
+        }
+      }
+      return;
+    }
+
     final member = payload['member'] is Map
         ? (payload['member'] as Map).cast<String, dynamic>()
         : payload;
+    final thread = member['thread'] is Map
+        ? (member['thread'] as Map).cast<String, dynamic>()
+        : (payload['thread'] is Map
+              ? (payload['thread'] as Map).cast<String, dynamic>()
+              : null);
     final persona = member['persona'] is Map
         ? (member['persona'] as Map).cast<String, dynamic>()
-        : null;
+        : (payload['persona'] is Map
+              ? (payload['persona'] as Map).cast<String, dynamic>()
+              : null);
+
+    final channelId = _parseInt(
+      payload['channel_id'] ??
+          payload['thread_id'] ??
+          thread?['id'] ??
+          member['channel_id'] ??
+          member['thread_id'] ??
+          (payload['channel'] is Map ? payload['channel']['id'] : null),
+    );
     final partnerId = _parseInt(
       payload['partner_id'] ?? persona?['id'] ?? member['partner_id'],
     );
     final partnerName =
         (payload['partner_name'] ??
+                partnersById[partnerId]?['name'] ??
                 persona?['name'] ??
                 member['name'] ??
                 'Someone')
             .toString();
-    final isTyping = payload['is_typing'] as bool? ?? true;
 
     if (channelId > 0) {
+      if (kDebugMode) {
+        debugPrint(
+          '[BUS] Typing -> channel=$channelId partner=$partnerId ($partnerName) isTyping=$defaultIsTyping',
+        );
+      }
       _typingController.add(
         OdooTypingEvent(
           channelId: channelId,
           partnerId: partnerId,
           partnerName: partnerName,
-          isTyping: isTyping,
+          isTyping: defaultIsTyping,
         ),
       );
     }
@@ -777,26 +1250,87 @@ class OdooBusService {
   }
 
   void _handleReactionPayload(Map<String, dynamic> payload) {
-    final messageId = _parseInt(payload['message_id'] ?? payload['id']);
-    final emoji = (payload['content'] ?? payload['emoji'] ?? '').toString();
+    final rawMsg = payload['message_id'] ?? payload['message'] ?? payload['id'];
+    final messageId = rawMsg is Map ? _parseInt(rawMsg['id']) : _parseInt(rawMsg);
+    final emoji = (payload['content'] ?? payload['emoji'] ?? '').toString().trim();
     if (messageId <= 0 || emoji.isEmpty) return;
 
-    final action = (payload['action'] ?? 'add').toString().toLowerCase();
+    final action = (payload['action'] ?? 'add').toString().trim().toLowerCase();
+    final isRemove = action == 'remove' || action == 'delete';
+    final channelId = _parseNullableInt(
+      payload['channel_id'] ?? payload['res_id'] ?? payload['thread_id'],
+    );
+    final partnerId = _parseNullableInt(
+      payload['partner_id'] ??
+          (payload['partner'] is Map ? payload['partner']['id'] : null) ??
+          (payload['persona'] is Map ? payload['persona']['id'] : null),
+    );
+    final partnerName =
+        (payload['partner_name'] ??
+                (payload['partner'] is Map ? payload['partner']['name'] : null) ??
+                (payload['persona'] is Map ? payload['persona']['name'] : null))
+            ?.toString();
+
+    if (kDebugMode) {
+      debugPrint(
+        '[BUS] Reaction -> msg=$messageId ch=$channelId partner=$partnerId emoji=$emoji action=$action',
+      );
+    }
+
     _reactionController.add(
       OdooReactionEvent(
         messageId: messageId,
-        channelId: _parseNullableInt(payload['channel_id']),
+        channelId: channelId,
         emoji: emoji,
-        partnerId: _parseNullableInt(payload['partner_id']),
-        partnerName: payload['partner_name']?.toString(),
+        partnerId: partnerId,
+        partnerName: partnerName,
         count: _parseNullableInt(payload['count']),
-        isRemove: action == 'remove' || action == 'delete',
+        isRemove: isRemove,
       ),
     );
   }
 
   void _handleDeletePayload(Map<String, dynamic> payload) {
-    final ids = payload['message_ids'] as List?;
+    final data = payload['data'] is Map
+        ? (payload['data'] as Map).cast<String, dynamic>()
+        : payload;
+
+    // Odoo 18 broadcasts `mail.record/delete` with `MessageReactions` or
+    // `mail.message.reaction` when reactions are removed — handle that BEFORE
+    // message deletion so removing a reaction never deletes the parent message!
+    final deletedReactions = <Map<String, dynamic>>[
+      ..._extractListOfMaps(data['MessageReactions']),
+      ..._extractListOfMaps(data['mail.message.reaction']),
+      ..._extractListOfMaps(data['message_reactions']),
+    ];
+    if (deletedReactions.isNotEmpty) {
+      for (final map in deletedReactions) {
+        final idInfo = _parseReactionRecordIdentity(map);
+        if (idInfo.messageId > 0 && idInfo.emoji.isNotEmpty) {
+          if (kDebugMode) {
+            debugPrint(
+              '[BUS] Reaction (record/delete) -> msg=${idInfo.messageId} emoji=${idInfo.emoji}',
+            );
+          }
+          _reactionController.add(
+            OdooReactionEvent(
+              messageId: idInfo.messageId,
+              channelId: _parseNullableInt(map['channel_id']),
+              emoji: idInfo.emoji,
+              partnerId: _parseNullableInt(map['partner_id']),
+              count: 0,
+              isRemove: true,
+            ),
+          );
+        }
+      }
+      if (!data.containsKey('message_ids') &&
+          !data.containsKey('mail.message')) {
+        return;
+      }
+    }
+
+    final ids = data['message_ids'] as List?;
     if (ids != null) {
       for (final rawId in ids) {
         final id = _parseInt(rawId);
@@ -807,12 +1341,12 @@ class OdooBusService {
         }
       }
     }
-    final singleId = _parseInt(payload['message_id'] ?? payload['id']);
+    final singleId = _parseInt(data['message_id'] ?? data['id']);
     if (singleId > 0) {
       _messageUpdateController.add(
         OdooMessageUpdateEvent(
           messageId: singleId,
-          channelId: _parseNullableInt(payload['channel_id']),
+          channelId: _parseNullableInt(data['channel_id']),
           isDeleted: true,
         ),
       );
@@ -864,39 +1398,100 @@ class OdooBusService {
     required int fallbackChannelId,
     required Map<int, Map<String, dynamic>> partnersById,
     required Map<int, Map<String, dynamic>> attachmentsById,
+    Map<int, Map<String, dynamic>> messagesById = const {},
   }) {
     final id = _parseInt(m['id']);
     if (id <= 0) return null;
 
-    // Resolve normalized Odoo 18 author (int ID or Map)
-    Map<String, dynamic>? authorMap;
-    final rawAuthor = m['author'] ?? m['author_id'];
-    if (rawAuthor is Map) {
-      authorMap = rawAuthor.cast<String, dynamic>();
-    } else if (rawAuthor is int && partnersById.containsKey(rawAuthor)) {
-      authorMap = partnersById[rawAuthor];
-    } else if (rawAuthor is int) {
-      authorMap = {'id': rawAuthor, 'name': 'User $rawAuthor'};
+    Map<String, dynamic>? resolveAuthor(dynamic rawAuthor) {
+      if (rawAuthor is Map) {
+        final rawMap = rawAuthor.cast<String, dynamic>();
+        final authorId = _parseInt(rawMap['id']);
+        if (authorId > 0 && partnersById.containsKey(authorId)) {
+          return {
+            ...partnersById[authorId]!,
+            ...rawMap,
+            if (rawMap['name'] == null ||
+                rawMap['name'].toString().trim().isEmpty)
+              'name': partnersById[authorId]!['name'],
+          };
+        }
+        return rawMap;
+      } else if (rawAuthor is List && rawAuthor.length >= 2) {
+        final authorId = _parseInt(rawAuthor[0]);
+        final partner = partnersById[authorId];
+        return {
+          if (partner != null) ...partner,
+          'id': authorId,
+          'name': rawAuthor[1]?.toString() ?? partner?['name'] ?? 'User',
+        };
+      } else if (rawAuthor is int && partnersById.containsKey(rawAuthor)) {
+        return partnersById[rawAuthor];
+      } else if (rawAuthor is int && rawAuthor > 0) {
+        return {'id': rawAuthor, 'name': 'User $rawAuthor'};
+      }
+      return null;
     }
 
-    // Resolve normalized Odoo 18 attachments (list of IDs or list of Maps)
-    final resolvedAttachments = <Map<String, dynamic>>[];
-    final rawAtts = m['attachments'] ?? m['attachment_ids'];
-    if (rawAtts is List) {
-      for (final a in rawAtts) {
-        if (a is Map) {
-          resolvedAttachments.add(a.cast<String, dynamic>());
-        } else if (a is int && attachmentsById.containsKey(a)) {
-          resolvedAttachments.add(attachmentsById[a]!);
+    List<Map<String, dynamic>> resolveAttachments(dynamic rawAtts) {
+      final list = <Map<String, dynamic>>[];
+      if (rawAtts is List) {
+        for (final a in rawAtts) {
+          if (a is Map) {
+            list.add(a.cast<String, dynamic>());
+          } else if (a is int && attachmentsById.containsKey(a)) {
+            list.add(attachmentsById[a]!);
+          }
         }
       }
+      return list;
     }
+
+    final authorMap = resolveAuthor(m['author'] ?? m['author_id']);
+    final resolvedAttachments = resolveAttachments(
+      m['attachments'] ?? m['attachment_ids'],
+    );
 
     final enriched = Map<String, dynamic>.from(m);
     if (authorMap != null) enriched['author'] = authorMap;
     if (resolvedAttachments.isNotEmpty) {
       enriched['attachments'] = resolvedAttachments;
     }
+
+    // Resolve normalized Odoo 18 `parentMessage` / `parent_id` references so
+    // replies carry the quoted message's body, author, and attachment preview.
+    final rawParent =
+        m['parentMessage'] ?? m['parent_message'] ?? m['parent_id'];
+    if (rawParent != null && rawParent != false) {
+      final parentId = rawParent is Map
+          ? _parseInt(rawParent['id'])
+          : (rawParent is List && rawParent.isNotEmpty
+                ? _parseInt(rawParent.first)
+                : _parseInt(rawParent));
+      Map<String, dynamic>? parentMap;
+      if (rawParent is Map) {
+        parentMap = Map<String, dynamic>.from(
+          rawParent.cast<String, dynamic>(),
+        );
+        if (parentId > 0 && messagesById.containsKey(parentId)) {
+          parentMap = {...messagesById[parentId]!, ...parentMap};
+        }
+      } else if (parentId > 0 && messagesById.containsKey(parentId)) {
+        parentMap = Map<String, dynamic>.from(messagesById[parentId]!);
+      }
+      if (parentMap != null) {
+        final pAuthor = resolveAuthor(
+          parentMap['author'] ?? parentMap['author_id'],
+        );
+        if (pAuthor != null) parentMap['author'] = pAuthor;
+        final pAtts = resolveAttachments(
+          parentMap['attachments'] ?? parentMap['attachment_ids'],
+        );
+        if (pAtts.isNotEmpty) parentMap['attachments'] = pAtts;
+        enriched['parentMessage'] = parentMap;
+      }
+    }
+
     enriched['channel_id'] ??=
         _parseNullableInt(m['res_id']) ??
         (fallbackChannelId > 0 ? fallbackChannelId : null);

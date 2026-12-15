@@ -9,10 +9,13 @@ import 'core/network/api_constants.dart';
 import 'core/network/auth_interceptor.dart';
 import 'core/network/odoo_bus_service.dart';
 import 'core/router/app_router.dart';
+import 'core/security/app_lock_provider.dart';
+import 'core/security/app_lock_screen.dart';
 import 'core/services/notification_service.dart';
 import 'core/storage/storage_service.dart';
 import 'core/theme/app_theme.dart';
 import 'core/theme/theme_provider.dart';
+import 'features/auth/data/providers/auth_api_provider.dart';
 import 'features/call/data/services/callkit_service.dart';
 import 'features/call/data/services/push_notification_service.dart';
 import 'features/call/presentation/pages/incoming_call_dialog.dart';
@@ -69,12 +72,20 @@ class _MyAppState extends ConsumerState<MyApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
 
     _sessionSub = SessionEvents.onSessionExpired.listen((_) async {
+      ref.read(appLockProvider.notifier).onUserLoggedOut();
       await StorageService.instance.clearAll();
       await OdooBusService.instance.disconnect();
       AppRouter.router.go(AppRouter.login);
     });
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final isLoggedIn = await StorageService.instance.isLoggedIn();
+      if (mounted) {
+        await ref
+            .read(appLockProvider.notifier)
+            .initialize(isLoggedIn: isLoggedIn);
+      }
+
       ref.read(callKitServiceProvider).initialize();
       ref.read(pushNotificationServiceProvider).initialize();
       // Activate global chat-list / presence / offline-queue coordinator
@@ -90,6 +101,15 @@ class _MyAppState extends ConsumerState<MyApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Synchronously apply App Lock & Privacy Shield BEFORE any async gap so
+    // protected chat screens are never exposed on screen lock / app switch.
+    final hasSessionSync =
+        (StorageService.instance.getTokenSync()?.isNotEmpty ?? false) ||
+        (StorageService.instance.getSessionCookieSync()?.isNotEmpty ?? false);
+    ref
+        .read(appLockProvider.notifier)
+        .onLifecycleChanged(state, isLoggedInOverride: hasSessionSync);
+
     if (state == AppLifecycleState.resumed) {
       StorageService.instance.getSessionCookie().then((cookie) {
         if (cookie != null && cookie.isNotEmpty) {
@@ -125,8 +145,14 @@ class _MyAppState extends ConsumerState<MyApp> with WidgetsBindingObserver {
       themeMode: themeMode,
       routerConfig: AppRouter.router,
       builder: (context, child) {
-        return Stack(
-          children: [if (child != null) child, const IncomingCallDialog()],
+        return AppLockGate(
+          onSignOut: () async {
+            await ref.read(authProvider.notifier).logout();
+            AppRouter.router.go(AppRouter.login);
+          },
+          child: Stack(
+            children: [if (child != null) child, const IncomingCallDialog()],
+          ),
         );
       },
     );

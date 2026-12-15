@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
+import '../../../../core/entitlements/premium_upgrade_dialog.dart';
 import '../../../../core/router/app_router.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../../../core/theme/app_colors.dart';
@@ -16,6 +19,7 @@ import '../../../chat/presentation/pages/shared_media_screen.dart';
 import '../../../chat/presentation/widgets/chat_input.dart';
 import '../../../chat/presentation/widgets/forward_message_sheet.dart';
 import '../../../chat/presentation/widgets/message_bubble.dart';
+import '../../../chat/presentation/widgets/typing_indicator_bubble.dart';
 import '../../data/providers/group_api_provider.dart';
 import '../../domain/models/group_model.dart';
 import 'view_members_screen.dart';
@@ -41,6 +45,9 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
   ChatMessageModel? _editingMessage;
   int? _myPartnerId;
   int _prevCount = 0;
+  int? _highlightedMessageId;
+  Timer? _highlightTimer;
+  final Map<int, GlobalKey> _messageKeys = {};
 
   String get _convKey =>
       ConversationsMetaState.groupKey(widget.group.channelId);
@@ -57,6 +64,13 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
           .read(groupMessagesProvider.notifier)
           .loadMessages(widget.group.channelId);
       if (!mounted) return;
+      final refreshedPid = await StorageService.instance.getPartnerId();
+      if (refreshedPid != null &&
+          refreshedPid > 0 &&
+          refreshedPid != _myPartnerId &&
+          mounted) {
+        setState(() => _myPartnerId = refreshedPid);
+      }
       final msgs = ref.read(groupMessagesProvider).messages;
       final lastId = msgs.isNotEmpty ? msgs.last.id : null;
       ref
@@ -74,6 +88,7 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
 
   @override
   void dispose() {
+    _highlightTimer?.cancel();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _messageController.dispose();
@@ -108,6 +123,63 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     }
   }
 
+  String? _replyPreviewText(ChatMessageModel? reply) {
+    if (reply == null) return null;
+    if (reply.cleanBody.isNotEmpty) return reply.cleanBody;
+    if (reply.attachments.isNotEmpty) {
+      return ChatMessageModel.describeAttachmentPreview(
+        reply.attachments.first,
+      );
+    }
+    return null;
+  }
+
+  void _scrollToRepliedMessage(
+    int targetId,
+    List<ChatMessageModel> reversedMessages,
+  ) {
+    final targetIdx = reversedMessages.indexWhere((m) => m.id == targetId);
+    if (targetIdx == -1) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Original message is older — scroll up to load it.'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      }
+      return;
+    }
+
+    final targetKey = _messageKeys[targetId];
+    if (targetKey?.currentContext != null) {
+      Scrollable.ensureVisible(
+        targetKey!.currentContext!,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOutCubic,
+        alignment: 0.5,
+      );
+    } else if (_scrollController.hasClients && reversedMessages.length > 1) {
+      final ratio = targetIdx / (reversedMessages.length - 1);
+      final targetOffset =
+          (ratio * _scrollController.position.maxScrollExtent).clamp(
+            0.0,
+            _scrollController.position.maxScrollExtent,
+          );
+      _scrollController.animateTo(
+        targetOffset,
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeOutCubic,
+      );
+    }
+
+    _highlightTimer?.cancel();
+    setState(() => _highlightedMessageId = targetId);
+    _highlightTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _highlightedMessageId = null);
+    });
+  }
+
   Future<void> _handleSendOrEdit() async {
     final text = _messageController.text.trim();
     if (text.isEmpty) return;
@@ -129,9 +201,7 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
         .sendMessage(
           channelId: widget.group.channelId,
           body: text,
-          replyToText: reply?.cleanBody.isNotEmpty == true
-              ? reply!.cleanBody
-              : reply?.attachments.firstOrNull?.filename,
+          replyToText: _replyPreviewText(reply),
           replyToAuthor: reply?.author.name,
           replyToId: reply?.id,
         );
@@ -163,7 +233,7 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
           channelId: widget.group.channelId,
           body: caption ?? '',
           attachments: [attachment],
-          replyToText: reply?.cleanBody,
+          replyToText: _replyPreviewText(reply),
           replyToAuthor: reply?.author.name,
           replyToId: reply?.id,
         );
@@ -218,6 +288,12 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
   }
 
   void _startGroupCall(GroupModel liveGroup, CallType type) {
+    final entitlement = ref.read(premiumEntitlementProvider);
+    if (!entitlement.canUseGroupCalls) {
+      PremiumUpgradeDialog.show(context, featureName: 'Group Calling');
+      return;
+    }
+
     final memberNames =
         liveGroup.members?.map((m) => m.name).toList() ?? <String>[];
     context.push(
@@ -335,23 +411,10 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
                 ),
 
                 if (messagesState.typingNames.isNotEmpty)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 20,
-                      vertical: 6,
-                    ),
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      messagesState.typingNames.length == 1
-                          ? '${messagesState.typingNames.first} is typing...'
-                          : '${messagesState.typingNames.take(2).join(', ')} are typing...',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontStyle: FontStyle.italic,
-                        color: AppColors.online,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+                  TypingIndicatorBubble(
+                    label: messagesState.typingNames.length == 1
+                        ? '${messagesState.typingNames.first} is typing'
+                        : '${messagesState.typingNames.take(2).join(', ')} are typing',
                   ),
 
                 ChatInput(
@@ -544,10 +607,12 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
         }
       },
       actions: [
-        IconButton(
-          icon: const Icon(Icons.videocam_outlined, size: 23),
-          color: AppColors.accentTeal,
+        PremiumCallIconButton(
+          icon: Icons.videocam_outlined,
+          iconSize: 23,
+          activeColor: AppColors.accentTeal,
           tooltip: 'Group Call',
+          isEntitled: ref.watch(premiumEntitlementProvider).canUseGroupCalls,
           onPressed: () => _startGroupCall(liveGroup, CallType.video),
         ),
         PopupMenuButton<String>(
@@ -678,44 +743,61 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
                   ),
                 ),
               ),
-            MessageBubble(
-              message: message,
-              isMe: isMe,
-              showSenderName: true,
-              currentPartnerId: _myPartnerId,
-              onReply: () => setState(() {
-                _editingMessage = null;
-                _replyingToMessage = message;
-              }),
-              onForward: () => ForwardMessageSheet.show(context, message),
-              onEdit: () => setState(() {
-                _replyingToMessage = null;
-                _editingMessage = message;
-                _messageController.text = message.cleanBody;
-              }),
-              onDelete: () => _confirmDelete(message.id),
-              onPin: () => ref
-                  .read(groupMessagesProvider.notifier)
-                  .togglePinMessage(message.id),
-              onStar: () => ref
-                  .read(groupMessagesProvider.notifier)
-                  .toggleStarMessage(message.id),
-              onRetry: message.isFailed
-                  ? () => ref
-                        .read(groupMessagesProvider.notifier)
-                        .retryFailedMessage(message.id)
-                  : null,
-              onCancelUpload:
-                  (message.uploadProgress != null &&
-                      message.uploadProgress! < 1.0 &&
-                      message.id < 0)
-                  ? () => ref
-                        .read(groupMessagesProvider.notifier)
-                        .cancelUpload(message.id)
-                  : null,
-              onReact: (emoji) => ref
-                  .read(groupMessagesProvider.notifier)
-                  .toggleReaction(message.id, emoji),
+            AnimatedContainer(
+              key: _messageKeys.putIfAbsent(message.id, () => GlobalKey()),
+              duration: const Duration(milliseconds: 300),
+              decoration: BoxDecoration(
+                color: _highlightedMessageId == message.id
+                    ? AppColors.primary.withValues(alpha: 0.14)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: MessageBubble(
+                message: message,
+                isMe: isMe,
+                showSenderName: true,
+                currentPartnerId: _myPartnerId,
+                onTapReplyQuote:
+                    (message.replyToId != null && message.replyToId! > 0)
+                    ? () => _scrollToRepliedMessage(
+                        message.replyToId!,
+                        reversedMessages,
+                      )
+                    : null,
+                onReply: () => setState(() {
+                  _editingMessage = null;
+                  _replyingToMessage = message;
+                }),
+                onForward: () => ForwardMessageSheet.show(context, message),
+                onEdit: () => setState(() {
+                  _replyingToMessage = null;
+                  _editingMessage = message;
+                  _messageController.text = message.cleanBody;
+                }),
+                onDelete: () => _confirmDelete(message.id),
+                onPin: () => ref
+                    .read(groupMessagesProvider.notifier)
+                    .togglePinMessage(message.id),
+                onStar: () => ref
+                    .read(groupMessagesProvider.notifier)
+                    .toggleStarMessage(message.id),
+                onRetry: message.isFailed
+                    ? () => ref
+                          .read(groupMessagesProvider.notifier)
+                          .retryFailedMessage(message.id)
+                    : null,
+                onCancelUpload:
+                    (message.uploadProgress != null &&
+                        message.uploadProgress! < 1.0 &&
+                        message.id < 0)
+                    ? () => ref
+                          .read(groupMessagesProvider.notifier)
+                          .cancelUpload(message.id)
+                    : null,
+                onReact: (emoji) => ref
+                    .read(groupMessagesProvider.notifier)
+                    .toggleReaction(message.id, emoji),
+              ),
             ),
           ],
         );

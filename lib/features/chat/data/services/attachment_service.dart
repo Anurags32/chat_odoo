@@ -11,6 +11,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../../../core/network/api_error_handler.dart';
 import '../../../../core/network/attachment_url_builder.dart';
 import '../../../../core/network/dio_client.dart';
+import '../../../../core/security/app_lock_provider.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../domain/models/channel_model.dart';
 
@@ -259,6 +260,7 @@ class AttachmentService {
     required ImageSource source,
   }) async {
     try {
+      AppLockNotifier.suppressNextExternalPicker();
       final XFile? image = await _imagePicker.pickImage(
         source: source,
         maxWidth: 1920,
@@ -304,6 +306,7 @@ class AttachmentService {
   /// Pick multiple images from gallery.
   Future<AttachmentPickResult> pickMultipleImagesWithResult() async {
     try {
+      AppLockNotifier.suppressNextExternalPicker();
       final List<XFile> images = await _imagePicker.pickMultiImage(
         maxWidth: 1920,
         maxHeight: 1920,
@@ -352,6 +355,7 @@ class AttachmentService {
     required ImageSource source,
   }) async {
     try {
+      AppLockNotifier.suppressNextExternalPicker();
       final XFile? video = await _imagePicker.pickVideo(
         source: source,
         maxDuration: const Duration(minutes: 5),
@@ -393,6 +397,7 @@ class AttachmentService {
   /// Pick supported document (PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT, CSV, ZIP).
   Future<AttachmentPickResult> pickDocumentWithResult() async {
     try {
+      AppLockNotifier.suppressNextExternalPicker();
       final file = await FilePicker.pickFile(
         type: FileType.custom,
         allowedExtensions: supportedDocumentExtensions,
@@ -739,6 +744,14 @@ class AttachmentService {
         return 'video/x-matroska';
       case 'webm':
         return 'video/webm';
+      case 'mp3':
+        return 'audio/mpeg';
+      case 'm4a':
+        return 'audio/mp4';
+      case 'wav':
+        return 'audio/wav';
+      case 'ogg':
+        return 'audio/ogg';
       case 'pdf':
         return 'application/pdf';
       case 'doc':

@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
+import '../../../../core/entitlements/premium_upgrade_dialog.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/widgets/empty_state_widget.dart';
 import '../../../../core/widgets/reusable_app_bars.dart';
@@ -34,6 +36,16 @@ class _CallsTabState extends ConsumerState<CallsTab> {
     CallType type, {
     int? channelId,
   }) {
+    final entitlement = ref.read(premiumEntitlementProvider);
+    final isVideo = type == CallType.video;
+    if (!entitlement.canMakeCall(isVideo: isVideo)) {
+      PremiumUpgradeDialog.show(
+        context,
+        featureName: isVideo ? 'Video Calling' : 'Voice Calling',
+      );
+      return;
+    }
+
     ref
         .read(callManagerProvider.notifier)
         .startCall(
@@ -55,6 +67,14 @@ class _CallsTabState extends ConsumerState<CallsTab> {
   }
 
   void _showNewCallDialog(List<ApiUserModel> users) {
+    final entitlement = ref.read(premiumEntitlementProvider);
+    if (!entitlement.canMakeVoiceCall && !entitlement.canMakeVideoCall) {
+      PremiumUpgradeDialog.show(
+        context,
+        featureName: 'Voice & Video Calling',
+      );
+      return;
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     showModalBottomSheet(
@@ -192,6 +212,7 @@ class _CallsTabState extends ConsumerState<CallsTab> {
   Widget build(BuildContext context) {
     final historyAsync = ref.watch(callLogsFutureProvider);
     final usersState = ref.watch(usersApiProvider);
+    final entitlement = ref.watch(premiumEntitlementProvider);
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Scaffold(
@@ -200,10 +221,21 @@ class _CallsTabState extends ConsumerState<CallsTab> {
         context: context,
         title: 'Calls',
         actions: [
-          IconButton(
-            icon: const Icon(Icons.settings_phone_rounded),
+          PremiumCallIconButton(
+            icon: Icons.settings_phone_rounded,
+            activeColor: AppColors.primary,
             tooltip: 'Odoo WebRTC Voice Portal',
-            onPressed: () => context.push('/rtc-connect'),
+            isEntitled: entitlement.isPremiumUser,
+            onPressed: () {
+              if (!entitlement.isPremiumUser) {
+                PremiumUpgradeDialog.show(
+                  context,
+                  featureName: 'Voice & Video Calling',
+                );
+                return;
+              }
+              context.push('/rtc-connect');
+            },
           ),
           IconButton(
             icon: const Icon(Icons.terminal_rounded),
@@ -220,12 +252,93 @@ class _CallsTabState extends ConsumerState<CallsTab> {
       floatingActionButton: FloatingActionButton(
         heroTag: 'calls_tab_fab',
         onPressed: () => _showNewCallDialog(usersState.users),
-        backgroundColor: AppColors.primary,
+        backgroundColor: entitlement.isPremiumUser
+            ? AppColors.primary
+            : const Color(0xFFD97706),
         elevation: 4,
-        child: const Icon(Icons.add_call, color: Colors.white),
+        child: Icon(
+          entitlement.isPremiumUser
+              ? Icons.add_call
+              : Icons.workspace_premium_rounded,
+          color: Colors.white,
+        ),
       ),
       body: Column(
         children: [
+          if (!entitlement.isPremiumUser)
+            Container(
+              margin: const EdgeInsets.fromLTRB(16, 8, 16, 6),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [
+                    const Color(0xFFF59E0B).withValues(alpha: isDark ? 0.22 : 0.14),
+                    const Color(0xFFD97706).withValues(alpha: isDark ? 0.12 : 0.06),
+                  ],
+                ),
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(
+                  color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: const BoxDecoration(
+                      color: Color(0xFFD97706),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(
+                      Icons.workspace_premium_rounded,
+                      color: Colors.white,
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Calling is a Premium Feature',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                            color: isDark
+                                ? AppColors.darkTextPrimary
+                                : AppColors.lightTextPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Upgrade to unlock HD Voice, Video & Group calls.',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: isDark
+                                ? AppColors.darkTextSecondary
+                                : AppColors.lightTextSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => PremiumUpgradeDialog.show(
+                      context,
+                      featureName: 'Voice & Video Calling',
+                    ),
+                    child: const Text(
+                      'Upgrade',
+                      style: TextStyle(
+                        color: Color(0xFFD97706),
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           // Filter Tabs (All, Missed)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -287,11 +400,17 @@ class _CallsTabState extends ConsumerState<CallsTab> {
                         : Icons.phone_in_talk_rounded,
                     title: _filterIndex == 1
                         ? 'No Missed Calls'
-                        : 'No Call Records',
+                        : (entitlement.isPremiumUser
+                              ? 'No Call Records'
+                              : 'Premium Voice & Video Calling'),
                     subtitle: _filterIndex == 1
                         ? 'You have answered all incoming calls!'
-                        : 'Connect with team members with crystal clear WebRTC calls.',
-                    buttonText: 'Start Call',
+                        : (entitlement.isPremiumUser
+                              ? 'Connect with team members with crystal clear WebRTC calls.'
+                              : 'Upgrade to Premium to make HD voice and video calls with your team.'),
+                    buttonText: entitlement.isPremiumUser
+                        ? 'Start Call'
+                        : 'View Premium Plans',
                     onButtonPressed: () => _showNewCallDialog(usersState.users),
                   );
                 }
@@ -435,13 +554,14 @@ class _CallsTabState extends ConsumerState<CallsTab> {
             ],
           ],
         ),
-        trailing: IconButton(
-          icon: Icon(
-            isVideo ? Icons.videocam_rounded : Icons.phone_rounded,
-            color: isVideo ? AppColors.accentTeal : AppColors.primary,
-            size: 22,
-          ),
+        trailing: PremiumCallIconButton(
+          icon: isVideo ? Icons.videocam_rounded : Icons.phone_rounded,
+          activeColor: isVideo ? AppColors.accentTeal : AppColors.primary,
+          iconSize: 22,
           tooltip: 'Call Back',
+          isEntitled: ref
+              .watch(premiumEntitlementProvider)
+              .canMakeCall(isVideo: isVideo),
           onPressed: () => _initiateCall(
             partnerId,
             partnerName,

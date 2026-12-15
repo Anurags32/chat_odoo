@@ -30,6 +30,7 @@ class ApiConstants {
   // ── Standard Odoo 18 Session & Discuss Endpoints ─────────────────────────
   static String get sessionAuthenticate =>
       '$_serverUrl/web/session/authenticate';
+  static String get sessionInfo => '$_serverUrl/web/session/get_session_info';
   static String get sessionDestroy => '$_serverUrl/web/session/destroy';
   static String get databaseList => '$_serverUrl/web/database/list';
   static String get webrtcPingChannel => '$_serverUrl/discuss/channel/ping';

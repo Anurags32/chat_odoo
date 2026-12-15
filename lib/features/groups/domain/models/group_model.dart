@@ -277,7 +277,7 @@ class GroupMessage {
   final String senderName;
   final String? senderAvatar;
   final DateTime date;
-  final bool isMe;
+  final bool? isMe;
   final List<MessageAttachment> attachments;
   final String? replyToText;
   final String? replyToAuthor;
@@ -297,7 +297,7 @@ class GroupMessage {
     required this.senderName,
     this.senderAvatar,
     required this.date,
-    required this.isMe,
+    this.isMe,
     this.attachments = const [],
     this.replyToText,
     this.replyToAuthor,
@@ -327,7 +327,7 @@ class GroupMessage {
       senderName: m.author.name,
       senderAvatar: m.author.avatar,
       date: m.parsedDate ?? DateTime.now(),
-      isMe: m.isMe ?? false,
+      isMe: m.isMe,
       attachments: m.attachments,
       replyToText: m.replyToText,
       replyToAuthor: m.replyToAuthor,

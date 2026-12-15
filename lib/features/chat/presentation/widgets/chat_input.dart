@@ -5,6 +5,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../data/services/attachment_service.dart';
+import '../../data/services/mp3_audio_converter.dart';
 import '../../data/services/voice_service.dart';
 import '../../domain/models/channel_model.dart';
 import 'emoji_picker_widget.dart';
@@ -49,6 +50,7 @@ class _ChatInputState extends State<ChatInput>
 
   // Voice recording & pre-send preview state
   bool _isRecording = false;
+  bool _isEncodingVoice = false;
   RecordedVoiceClip? _previewClip;
   int _recordSeconds = 0;
   Timer? _recordTimer;
@@ -212,19 +214,39 @@ class _ChatInputState extends State<ChatInput>
     if (!_isRecording) return;
     _recordTimer?.cancel();
     _ampSub?.cancel();
-    final clip = await VoiceService.instance.stopRecordingForPreview();
-    if (!mounted) return;
     setState(() {
       _isRecording = false;
-      _previewClip = clip;
+      _isEncodingVoice = true;
       _recordSeconds = 0;
     });
-    if (clip == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Recording too short (hold at least 1 second).'),
-        ),
-      );
+    try {
+      final clip = await VoiceService.instance.stopRecordingForPreview();
+      if (!mounted) return;
+      setState(() {
+        _isEncodingVoice = false;
+        _previewClip = clip;
+      });
+      if (clip == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Recording too short (hold at least 1 second).'),
+          ),
+        );
+      }
+    } on Mp3ConversionException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isEncodingVoice = false;
+        _previewClip = null;
+      });
+      _showErrorSnack('Could not encode MP3 voice message: ${e.message}');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isEncodingVoice = false;
+        _previewClip = null;
+      });
+      _showErrorSnack('Failed to prepare MP3 voice message. Please try again.');
     }
   }
 
@@ -232,15 +254,33 @@ class _ChatInputState extends State<ChatInput>
     if (!_isRecording) return;
     _recordTimer?.cancel();
     _ampSub?.cancel();
-    final clip = await VoiceService.instance.stopRecordingForPreview();
-    if (!mounted) return;
     setState(() {
       _isRecording = false;
+      _isEncodingVoice = true;
       _previewClip = null;
       _recordSeconds = 0;
     });
-    if (clip != null) {
-      widget.onSendAttachment?.call(clip.attachment);
+    try {
+      final clip = await VoiceService.instance.stopRecordingForPreview();
+      if (!mounted) return;
+      setState(() => _isEncodingVoice = false);
+      if (clip != null) {
+        widget.onSendAttachment?.call(clip.attachment);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Recording too short (hold at least 1 second).'),
+          ),
+        );
+      }
+    } on Mp3ConversionException catch (e) {
+      if (!mounted) return;
+      setState(() => _isEncodingVoice = false);
+      _showErrorSnack('Could not encode MP3 voice message: ${e.message}');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isEncodingVoice = false);
+      _showErrorSnack('Failed to encode MP3 voice message. Please try again.');
     }
   }
 
@@ -587,7 +627,9 @@ class _ChatInputState extends State<ChatInput>
     final snippet = clean.isNotEmpty
         ? clean
         : (widget.replyingToMessage!.attachments.isNotEmpty
-              ? widget.replyingToMessage!.attachments.first.filename
+              ? ChatMessageModel.describeAttachmentPreview(
+                  widget.replyingToMessage!.attachments.first,
+                )
               : 'Attachment');
 
     return Container(
@@ -782,7 +824,7 @@ class _ChatInputState extends State<ChatInput>
                         ),
                       ),
                       Text(
-                        '$durText • ${clip.attachment.formattedSize}',
+                        '$durText • MP3 • ${clip.attachment.formattedSize}',
                         style: TextStyle(
                           fontSize: 11,
                           color: isDark
@@ -830,6 +872,36 @@ class _ChatInputState extends State<ChatInput>
             top: false,
             child: _isRecording
                 ? _buildRecordingBar(isDark)
+                : _isEncodingVoice
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    child: Row(
+                      children: [
+                        const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: AppColors.primary,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Text(
+                          'Encoding MP3 voice message...',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: isDark
+                                ? AppColors.darkTextPrimary
+                                : AppColors.lightTextPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
                 : _previewClip != null
                 ? _buildVoicePreviewBar(isDark)
                 : Row(

@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
+import '../../../../core/config/app_environment.dart';
 import '../../../../core/network/api_constants.dart';
 import '../../../../core/network/api_error_handler.dart';
 import '../../../../core/network/api_response.dart';
@@ -74,6 +75,7 @@ class AuthApiService {
         await _storageService.saveUserData(
           userId: loginResponse.userId,
           userName: loginResponse.userName,
+          partnerId: loginResponse.partnerId,
           expiryTime: loginResponse.expiryTime,
           email: login.contains('@') ? login : null,
         );
@@ -186,6 +188,7 @@ class AuthApiService {
         await _storageService.saveUserData(
           userId: loginResponse.userId,
           userName: loginResponse.userName,
+          partnerId: loginResponse.partnerId,
           expiryTime: loginResponse.expiryTime,
         );
         await authenticateOdooSession(
@@ -326,74 +329,133 @@ class AuthApiService {
 
   /// Authenticate standard Odoo web session (/web/session/authenticate)
   /// and store `session_id` securely without overwriting `expiryTime`.
+  /// If a stale database name fails, automatically retries once against the
+  /// configured default database (`discuss_app`) so `partner_id` is hydrated.
   Future<String?> authenticateOdooSession({
     required String login,
     required String password,
     String? db,
   }) async {
-    try {
-      final dbToUse = db ?? ApiConstants.database;
-      final response = await _dioClient.post(
-        ApiConstants.sessionAuthenticate,
-        data: {
-          'jsonrpc': '2.0',
-          'params': {'db': dbToUse, 'login': login, 'password': password},
-        },
-      );
+    final primaryDb = db ?? ApiConstants.database;
+    final defaultDb = AppEnvironmentConfig.current.database;
+    final candidates = <String>[
+      primaryDb,
+      if (defaultDb.isNotEmpty && defaultDb != primaryDb) defaultDb,
+    ];
 
-      String? sessionId;
+    for (final dbToUse in candidates) {
+      try {
+        final response = await _dioClient.post(
+          ApiConstants.sessionAuthenticate,
+          data: {
+            'jsonrpc': '2.0',
+            'params': {'db': dbToUse, 'login': login, 'password': password},
+          },
+        );
 
-      if (response.data is Map && response.data['result'] is Map) {
-        final result = response.data['result'] as Map;
-        sessionId = result['session_id'] as String?;
-        final pId = result['partner_id'] is int
-            ? result['partner_id'] as int
-            : int.tryParse(result['partner_id']?.toString() ?? '');
-        final uId = result['uid'] is int
-            ? result['uid'] as int
-            : int.tryParse(result['uid']?.toString() ?? '');
-        final uName = result['name'] as String?;
-        final username = result['username'] as String?;
-        if (pId != null || uId != null) {
-          // NOTE: expiryTime intentionally omitted so valid token expiry is preserved!
-          await _storageService.saveUserData(
-            userId: uId ?? (await _storageService.getUserId()) ?? 0,
-            userName: uName ?? (await _storageService.getUserName()) ?? login,
-            partnerId: pId,
-            email: (username != null && username.contains('@'))
-                ? username
-                : null,
-          );
+        String? sessionId;
+
+        if (response.data is Map && response.data['result'] is Map) {
+          final result = response.data['result'] as Map;
+          sessionId = result['session_id'] as String?;
+          final pId = result['partner_id'] is int
+              ? result['partner_id'] as int
+              : int.tryParse(result['partner_id']?.toString() ?? '');
+          final uId = result['uid'] is int
+              ? result['uid'] as int
+              : int.tryParse(result['uid']?.toString() ?? '');
+          final uName = result['name'] as String?;
+          final username = result['username'] as String?;
+          if (pId != null || uId != null) {
+            // NOTE: expiryTime intentionally omitted so valid token expiry is preserved!
+            await _storageService.saveUserData(
+              userId: uId ?? (await _storageService.getUserId()) ?? 0,
+              userName: uName ?? (await _storageService.getUserName()) ?? login,
+              partnerId: pId,
+              email: (username != null && username.contains('@'))
+                  ? username
+                  : null,
+            );
+          }
+
+          if (dbToUse != primaryDb) {
+            ApiConstants.updateConfig(database: dbToUse);
+            await _storageService.saveServerConfig(
+              serverUrl: ApiConstants.serverUrl,
+              database: dbToUse,
+            );
+          }
+        } else {
+          // Database mismatch or JSON-RPC error -> try fallback DB if available
+          continue;
         }
-      }
 
-      if (sessionId == null || sessionId.isEmpty) {
-        final cookies = response.headers['set-cookie'];
-        if (cookies != null) {
-          for (final c in cookies) {
-            final match = RegExp(r'session_id=([^;]+)').firstMatch(c);
-            if (match != null) {
-              sessionId = match.group(1);
-              break;
+        if (sessionId == null || sessionId.isEmpty) {
+          final cookies = response.headers['set-cookie'];
+          if (cookies != null) {
+            for (final c in cookies) {
+              final match = RegExp(r'session_id=([^;]+)').firstMatch(c);
+              if (match != null) {
+                sessionId = match.group(1);
+                break;
+              }
             }
           }
         }
-      }
 
-      if (sessionId != null && sessionId.isNotEmpty) {
-        await _storageService.saveSessionCookie(sessionId);
-        if (kDebugMode) {
-          debugPrint('[AUTH] Odoo session cookie stored securely.');
+        if (sessionId != null && sessionId.isNotEmpty) {
+          await _storageService.saveSessionCookie(sessionId);
+          if (kDebugMode) {
+            debugPrint(
+              '[AUTH] Odoo session cookie stored securely (db=$dbToUse).',
+            );
+          }
+          return sessionId;
+        } else if (kDebugMode) {
+          debugPrint(
+            '[AUTH] Warning: session_id not present in authenticate response.',
+          );
         }
-        return sessionId;
-      } else if (kDebugMode) {
-        debugPrint(
-          '[AUTH] Warning: session_id not present in authenticate response.',
-        );
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint(
+            '[AUTH] Error during Odoo session authentication (db=$dbToUse): $e',
+          );
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Hydrate the logged-in user's Odoo `partner_id` from `/web/session/get_session_info`
+  /// if it was not persisted yet (e.g. upgraded install with missing `partner_id`).
+  Future<int?> hydratePartnerIdIfMissing() async {
+    final existing = await _storageService.getPartnerId();
+    if (existing != null && existing > 0) return existing;
+
+    try {
+      final response = await _dioClient.post(
+        ApiConstants.sessionInfo,
+        data: {'jsonrpc': '2.0', 'params': {}},
+      );
+      if (response.statusCode == 200 &&
+          response.data is Map &&
+          response.data['result'] is Map) {
+        final result = response.data['result'] as Map;
+        final pId = result['partner_id'] is int
+            ? result['partner_id'] as int
+            : int.tryParse(result['partner_id']?.toString() ?? '');
+        if (pId != null && pId > 0) {
+          await _storageService.savePartnerId(pId);
+          if (kDebugMode) {
+            debugPrint('[AUTH] Hydrated missing partner_id=$pId from session.');
+          }
+          return pId;
+        }
       }
     } catch (e) {
       if (kDebugMode) {
-        debugPrint('[AUTH] Error during Odoo session authentication: $e');
+        debugPrint('[AUTH] hydratePartnerIdIfMissing warning: $e');
       }
     }
     return null;

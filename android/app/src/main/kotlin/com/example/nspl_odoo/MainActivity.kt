@@ -4,11 +4,11 @@ import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
 import androidx.core.app.NotificationManagerCompat
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
     companion object {
         private const val NOTIFICATION_CHANNEL = "com.example.nspl_odoo/notifications"
         private const val CHAT_GROUP_KEY = "com.example.nspl_odoo.CHAT_MESSAGES"

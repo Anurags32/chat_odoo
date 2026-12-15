@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_callkit_incoming/entities/entities.dart';
 import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
 import '../../../../core/router/app_router.dart';
 import '../models/call_model.dart';
 import '../providers/call_provider.dart';
@@ -32,13 +33,23 @@ class CallKitService {
     _eventSubscription?.cancel();
   }
 
-  /// Show the native system incoming call UI (CallKit on iOS, Full-Screen Intent on Android)
+  /// Show the native system incoming call UI (CallKit on iOS, Full-Screen Intent on Android).
+  /// Strictly gated by [PremiumEntitlementService.canReceiveCalls].
   static Future<void> showIncomingCallStatic({
     required int callId,
     required String callerName,
     required CallType callType,
     String? avatar,
   }) async {
+    if (!PremiumEntitlementService.instance.canReceiveCalls) {
+      if (kDebugMode) {
+        debugPrint(
+          '[CallKit] Suppressed incoming call UI ($callId): Premium subscription required.',
+        );
+      }
+      return;
+    }
+
     final params = CallKitParams(
       id: callId.toString(),
       nameCaller: callerName,
@@ -130,6 +141,7 @@ class CallKitService {
 
   /// Check if the user launched or resumed the app by clicking 'Accept'
   Future<void> checkPendingCall() async {
+    if (!PremiumEntitlementService.instance.canReceiveCalls) return;
     try {
       final activeCalls = await FlutterCallkitIncoming.activeCalls();
       if (activeCalls.isNotEmpty) {
@@ -165,6 +177,10 @@ class CallKitService {
 
   void _handleCallKitEvent(CallEvent event) {
     debugPrint('[CallKit] Event: ${event.eventName}');
+    if (!PremiumEntitlementService.instance.canReceiveCalls) {
+      endAllCallsStatic();
+      return;
+    }
 
     switch (event) {
       case CallEventActionCallAccept(:final callKitParams):

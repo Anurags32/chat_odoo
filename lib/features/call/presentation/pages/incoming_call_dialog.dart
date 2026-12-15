@@ -2,6 +2,7 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../data/models/call_model.dart';
 import '../../data/providers/call_provider.dart';
@@ -11,6 +12,10 @@ class IncomingCallDialog extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final entitlement = ref.watch(premiumEntitlementProvider);
+    if (!entitlement.canReceiveCalls) {
+      return const SizedBox.shrink();
+    }
     final callState = ref.watch(callManagerProvider);
     final callManager = ref.read(callManagerProvider.notifier);
     final call = callState.activeCall;

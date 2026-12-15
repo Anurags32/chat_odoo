@@ -5,6 +5,7 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
 import '../../../../core/network/api_constants.dart';
 import '../../../../core/network/dio_client.dart';
 import '../../../../core/services/notification_service.dart';
@@ -116,8 +117,16 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   final data = message.data;
   final callId = _extractCallId(data);
 
-  // 1. Incoming Call
+  // 1. Incoming Call (strictly gated by Premium calling entitlement)
   if (_isCallNotification(data, message.notification)) {
+    if (!PremiumEntitlementService.instance.canReceiveCalls) {
+      if (kDebugMode) {
+        debugPrint(
+          '[Push Background] Ignored incoming call push: Premium required.',
+        );
+      }
+      return;
+    }
     if (callId != null) {
       final callerName = _extractCallerName(data, message.notification);
       final callType = _extractCallType(data);
@@ -159,21 +168,26 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       'Sent you a message';
 
   final channelId = int.tryParse(
-    (data['channel_id'] ?? data['channelId'])?.toString() ?? '',
+    (data['channel_id'] ?? data['channelId'] ?? data['res_id'])?.toString() ??
+        '',
   );
+  final cleanGroup = NotificationService.cleanGroupName(data['group_name']);
   final notifId = NotificationService.channelNotificationId(
     channelId,
     fallbackKey: senderName,
   );
 
-  await NotificationService.instance.initialize(requestPermissions: false);
+  await NotificationService.instance.initialize(
+    requestPermissions: false,
+    isBackgroundIsolate: true,
+  );
   await NotificationService.instance.showChatNotification(
     id: notifId,
     title: senderName,
     body: messageText,
     payload: data.isNotEmpty ? data : {'title': senderName, 'body': messageText},
     avatarBase64: data['avatar'] as String?,
-    groupName: data['group_name'] as String?,
+    groupName: cleanGroup,
     dedupKey: _buildDedupKey(message),
   );
 }
@@ -277,6 +291,14 @@ class PushNotificationService {
         final callId = _extractCallId(data);
 
         if (_isCallNotification(data, message.notification)) {
+          if (!PremiumEntitlementService.instance.canReceiveCalls) {
+            if (kDebugMode) {
+              debugPrint(
+                '[Push] Ignored foreground incoming call push: Premium required.',
+              );
+            }
+            return;
+          }
           if (callId != null) {
             final callerName = _extractCallerName(data, message.notification);
             final callType = _extractCallType(data);
@@ -299,7 +321,9 @@ class PushNotificationService {
         }
 
         final channelId = int.tryParse(
-          (data['channel_id'] ?? data['channelId'])?.toString() ?? '',
+          (data['channel_id'] ?? data['channelId'] ?? data['res_id'])
+                  ?.toString() ??
+              '',
         );
 
         // Suppress if user is actively viewing this chat
@@ -314,11 +338,8 @@ class PushNotificationService {
         final partnerId = int.tryParse(
           (data['partner_id'] ?? data['sender_id'])?.toString() ?? '',
         );
-        final isGroup =
-            data['is_group'] == true ||
-            data['is_group'] == 'true' ||
-            data['type'] == 'group' ||
-            data.containsKey('group_name');
+        final isGroup = NotificationService.isGroupPayload(data);
+        final cleanGroup = NotificationService.cleanGroupName(data['group_name']);
         final convKey = isGroup
             ? 'grp_${channelId ?? 0}'
             : 'dm_${partnerId ?? 0}';
@@ -349,7 +370,7 @@ class PushNotificationService {
               ? data
               : {'title': senderName, 'body': messageText},
           avatarBase64: data['avatar'] as String?,
-          groupName: data['group_name'] as String?,
+          groupName: cleanGroup,
           dedupKey: _buildDedupKey(message),
         );
       });

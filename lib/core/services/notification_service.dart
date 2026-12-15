@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import '../../features/chat/domain/models/channel_model.dart';
+import '../entitlements/premium_entitlement.dart';
 import '../network/api_constants.dart';
 import '../router/app_router.dart';
 import '../storage/storage_service.dart';
@@ -25,11 +26,11 @@ enum DirectReplyResult {
 @pragma('vm:entry-point')
 Future<void> notificationTapBackground(NotificationResponse response) async {
   WidgetsFlutterBinding.ensureInitialized();
-  await StorageService.init();
+  await StorageService.reloadForBackgroundIsolate();
 
   if (kDebugMode) {
     debugPrint(
-      '[NotificationService] Background action: ${response.actionId}',
+      '[QuickReply] Background action received -> actionId=${response.actionId}, id=${response.id}, hasInput=${response.input?.isNotEmpty == true}',
     );
   }
 
@@ -40,16 +41,22 @@ Future<void> notificationTapBackground(NotificationResponse response) async {
     ApiConstants.updateConfig(serverUrl: savedServer, database: savedDb);
   }
 
-  await NotificationService.instance.initialize(requestPermissions: false);
+  await NotificationService.instance.initialize(
+    requestPermissions: false,
+    isBackgroundIsolate: true,
+  );
 
   if (response.actionId == NotificationService.actionReply) {
     final replyText = response.input?.trim();
     if (replyText != null && replyText.isNotEmpty) {
-      await NotificationService.sendDirectReply(
+      final result = await NotificationService.sendDirectReply(
         payloadStr: response.payload,
         replyText: replyText,
         notificationId: response.id ?? 0,
       );
+      if (kDebugMode) {
+        debugPrint('[QuickReply] Result: $result');
+      }
     }
   } else if (response.actionId == NotificationService.actionMarkRead) {
     await NotificationService.handleMarkAsReadAction(
@@ -98,6 +105,14 @@ class NotificationService {
   // In-memory idempotency guard against rapid duplicate RemoteInput deliveries
   static final Map<String, DateTime> _recentReplyFingerprints = {};
 
+  // Broadcasts confirmed Quick Reply messages to any active ChatNotifier /
+  // GroupMessagesNotifier in the same isolate so they render immediately on
+  // the right side (`isMe: true`) without waiting on or clashing with Bus echoes.
+  static final StreamController<ChatMessageModel> _directReplySentController =
+      StreamController<ChatMessageModel>.broadcast();
+  static Stream<ChatMessageModel> get onDirectReplySent =>
+      _directReplySentController.stream;
+
   int? get activeChannelId => _activeChannelId;
 
   void setActiveChannelId(int? channelId) {
@@ -114,10 +129,40 @@ class NotificationService {
     return 100000 + hash;
   }
 
+  /// Safely determine whether a notification payload represents a group chat.
+  /// Avoids false positives when backend includes `"group_name": ""` or `"is_group": "false"`.
+  static bool isGroupPayload(Map<String, dynamic> data) {
+    final rawFlag = data['is_group'];
+    if (rawFlag == false) return false;
+    final flagStr = rawFlag?.toString().trim().toLowerCase();
+    if (flagStr == 'false' || flagStr == '0') return false;
+    if (rawFlag == true || flagStr == 'true' || flagStr == '1') return true;
+
+    final type = (data['type'] ?? data['channel_type'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    if (type == 'group' || type == 'channel') return true;
+
+    final groupName = cleanGroupName(data['group_name']);
+    return groupName != null;
+  }
+
+  /// Return non-empty group name or `null` for blank / `"false"` / `"null"` markers.
+  static String? cleanGroupName(dynamic raw) {
+    if (raw == null || raw == false) return null;
+    final s = raw.toString().trim();
+    if (s.isEmpty || s.toLowerCase() == 'false' || s.toLowerCase() == 'null') {
+      return null;
+    }
+    return s;
+  }
+
   /// Initialize local notifications plugin, channels, and iOS/Android action categories.
   Future<void> initialize({
     void Function(NotificationResponse response)? onNotificationTap,
     bool requestPermissions = true,
+    bool isBackgroundIsolate = false,
   }) async {
     if (_isInitialized) return;
 
@@ -186,7 +231,9 @@ class NotificationService {
           _handleNotificationTap(response);
         }
       },
-      onDidReceiveBackgroundNotificationResponse: notificationTapBackground,
+      onDidReceiveBackgroundNotificationResponse: isBackgroundIsolate
+          ? null
+          : notificationTapBackground,
     );
 
     final androidPlugin = _notificationsPlugin
@@ -582,22 +629,28 @@ class NotificationService {
 
     try {
       final payload = jsonDecode(payloadStr) as Map<String, dynamic>;
-      final rawChannelId = payload['channel_id'] ?? payload['channelId'];
+      final rawChannelId =
+          payload['channel_id'] ?? payload['channelId'] ?? payload['res_id'];
       final channelId = int.tryParse(rawChannelId?.toString() ?? '');
-      final isGroup =
-          payload['is_group'] == true ||
-          payload['is_group'] == 'true' ||
-          payload['type'] == 'group' ||
-          payload.containsKey('group_name');
+      final isGroup = isGroupPayload(payload);
       final senderName =
           (payload['sender_name'] ??
                   payload['name'] ??
                   payload['title'] ??
                   'Chat')
               .toString();
-      final groupName = payload['group_name']?.toString();
+      final groupName = cleanGroupName(payload['group_name']);
+
+      if (kDebugMode) {
+        debugPrint(
+          '[QuickReply] Parsed payload -> channelId=$channelId, isGroup=$isGroup, sender=$senderName',
+        );
+      }
 
       if (channelId == null || channelId <= 0) {
+        if (kDebugMode) {
+          debugPrint('[QuickReply] Aborted: missing/invalid channel_id in payload.');
+        }
         return DirectReplyResult.invalidPayload;
       }
 
@@ -640,6 +693,9 @@ class NotificationService {
           : '$serverUrl/api/chat/send';
 
       final requestBody = {'channel_id': channelId, 'body': trimmedReply};
+      if (kDebugMode) {
+        debugPrint('[QuickReply] Sending -> POST $endpoint (channel=$channelId)');
+      }
 
       // 3. Submit reply to Odoo backend
       int statusCode;
@@ -653,7 +709,15 @@ class NotificationService {
         );
         statusCode = result.statusCode;
         responseJson = result.json;
-      } on SocketException {
+        if (kDebugMode) {
+          debugPrint(
+            '[QuickReply] Response -> HTTP $statusCode | body=$responseJson',
+          );
+        }
+      } on SocketException catch (e) {
+        if (kDebugMode) {
+          debugPrint('[QuickReply] Offline/SocketException: $e');
+        }
         await _queueOfflineReply(
           channelId: channelId,
           body: trimmedReply,
@@ -842,32 +906,87 @@ class NotificationService {
   }) async {
     try {
       final storage = StorageService.instance;
-      final myPartnerId = await storage.getPartnerId() ?? 0;
+      var myPartnerId = await storage.getPartnerId() ?? 0;
       final myName = await storage.getUserName() ?? 'You';
+
+      // Extract authoritative server message ID & author partner ID when present
+      final serverMsgMap = serverJson?['message'] is Map
+          ? (serverJson!['message'] as Map).cast<String, dynamic>()
+          : null;
       final msgId = (serverJson?['message_id'] is int)
           ? serverJson!['message_id'] as int
-          : (serverJson?['message'] is Map && serverJson!['message']['id'] is int
-                ? serverJson['message']['id'] as int
+          : (serverMsgMap?['id'] is int
+                ? serverMsgMap!['id'] as int
                 : DateTime.now().millisecondsSinceEpoch);
+
+      if (myPartnerId <= 0 && serverMsgMap?['author'] is Map) {
+        final rawAuthorId = serverMsgMap!['author']['id'];
+        final parsedAuthorId = rawAuthorId is int
+            ? rawAuthorId
+            : int.tryParse(rawAuthorId?.toString() ?? '');
+        if (parsedAuthorId != null && parsedAuthorId > 0) {
+          myPartnerId = parsedAuthorId;
+          await storage.savePartnerId(myPartnerId);
+        }
+      }
+
+      // Resolve target direct-chat partnerId from cached contacts when FCM
+      // payload only supplied channel_id.
+      var resolvedPartnerId = partnerId;
+      if (!isGroup && (resolvedPartnerId == null || resolvedPartnerId <= 0)) {
+        final contacts = await storage.getCachedContacts();
+        if (contacts != null) {
+          for (final item in contacts) {
+            if (item is Map) {
+              final cChId = int.tryParse(item['channel_id']?.toString() ?? '');
+              final cPid = int.tryParse(item['partner_id']?.toString() ?? '');
+              if (cChId == channelId && cPid != null && cPid > 0) {
+                resolvedPartnerId = cPid;
+                break;
+              }
+            }
+          }
+        }
+      }
 
       final msg = ChatMessageModel(
         id: msgId,
         body: body,
-        date: DateTime.now().toUtc().toIso8601String(),
+        date:
+            serverMsgMap?['date']?.toString() ??
+            DateTime.now().toUtc().toIso8601String(),
         channelId: channelId,
         author: MessageAuthor(id: myPartnerId, name: myName),
         isMe: true,
         deliveryStatus: 'sent',
       );
 
+      if (!_directReplySentController.isClosed) {
+        _directReplySentController.add(msg);
+      }
+
       if (isGroup) {
         final existing = await storage.getCachedGroupMessages(channelId) ?? [];
-        existing.add(msg.toJson());
+        final idx = existing.indexWhere(
+          (m) => m is Map && m['id'] == msg.id,
+        );
+        if (idx != -1) {
+          existing[idx] = msg.toJson();
+        } else {
+          existing.add(msg.toJson());
+        }
         await storage.cacheGroupMessages(channelId, existing);
-      } else if (partnerId != null && partnerId > 0) {
-        final existing = await storage.getCachedMessages(partnerId) ?? [];
-        existing.add(msg.toJson());
-        await storage.cacheMessages(partnerId, existing);
+      } else if (resolvedPartnerId != null && resolvedPartnerId > 0) {
+        final existing = await storage.getCachedMessages(resolvedPartnerId) ?? [];
+        final idx = existing.indexWhere(
+          (m) => m is Map && m['id'] == msg.id,
+        );
+        if (idx != -1) {
+          existing[idx] = msg.toJson();
+        } else {
+          existing.add(msg.toJson());
+        }
+        await storage.cacheMessages(resolvedPartnerId, existing);
       }
     } catch (_) {}
   }
@@ -964,6 +1083,10 @@ class NotificationService {
         .toLowerCase();
 
     if (type == 'call' || type == 'incoming' || type == 'webrtc_call') {
+      if (!PremiumEntitlementService.instance.canReceiveCalls) {
+        AppRouter.router.go(AppRouter.home);
+        return;
+      }
       final callTypeStr = (data['call_type'] ?? 'audio')
           .toString()
           .toLowerCase();
@@ -975,11 +1098,7 @@ class NotificationService {
       return;
     }
 
-    final isGroup =
-        data['is_group'] == true ||
-        data['is_group'] == 'true' ||
-        type == 'group' ||
-        data.containsKey('group_name');
+    final isGroup = isGroupPayload(data);
 
     if (isGroup) {
       AppRouter.router.push(AppRouter.groupChat, extra: data);

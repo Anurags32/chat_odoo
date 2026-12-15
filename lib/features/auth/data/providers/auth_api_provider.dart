@@ -1,4 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/entitlements/premium_entitlement.dart';
+import '../../../../core/security/app_lock_provider.dart';
 import '../services/auth_api_service.dart';
 import '../../domain/models/login_response.dart';
 import '../../domain/models/api_user_model.dart';
@@ -39,8 +41,9 @@ class AuthState {
 // Auth provider
 class AuthNotifier extends StateNotifier<AuthState> {
   final AuthApiService _authApiService;
+  final Ref? _ref;
 
-  AuthNotifier(this._authApiService) : super(AuthState());
+  AuthNotifier(this._authApiService, [this._ref]) : super(AuthState());
 
   Future<void> login(
     String login,
@@ -58,6 +61,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
     );
 
     if (response.success && response.data != null) {
+      await _ref?.read(appLockProvider.notifier).onUserLoggedIn();
       state = state.copyWith(
         isLoading: false,
         isAuthenticated: true,
@@ -76,6 +80,8 @@ class AuthNotifier extends StateNotifier<AuthState> {
   /// Always reset local auth state upon logout even if remote logout fails offline.
   Future<void> logout() async {
     state = state.copyWith(isLoading: true, error: null);
+    _ref?.read(appLockProvider.notifier).onUserLoggedOut();
+    _ref?.read(premiumEntitlementProvider.notifier).reset();
     await _authApiService.logout();
     state = AuthState();
   }
@@ -87,7 +93,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
 final authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) {
   final authApiService = ref.watch(authApiServiceProvider);
-  return AuthNotifier(authApiService);
+  return AuthNotifier(authApiService, ref);
 });
 
 // Users state

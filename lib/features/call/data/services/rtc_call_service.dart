@@ -73,6 +73,8 @@ class RtcCallService extends ChangeNotifier {
   RTCVideoRenderer get remoteRenderer =>
       primaryPeer?.remoteRenderer ?? localRenderer;
 
+  bool _isDisposed = false;
+
   RtcCallService({
     required OdooApi odooApi,
     required SignalingService signalingService,
@@ -1530,10 +1532,12 @@ class RtcCallService extends ChangeNotifier {
       'Call terminated and all resources disposed.',
       tag: 'CALL',
     );
+    if (_isDisposed) return;
     notifyListeners();
 
     // Reset to idle after 1500ms so new incoming/outgoing calls start with clean state
     Future.delayed(const Duration(milliseconds: 1500), () {
+      if (_isDisposed) return;
       if (_status == CallStatus.ended || _status == CallStatus.failed) {
         resetToIdle();
       }
@@ -1602,6 +1606,7 @@ class RtcCallService extends ChangeNotifier {
 
   /// Reset CallService to clean idle state
   void resetToIdle() {
+    if (_isDisposed) return;
     _status = CallStatus.idle;
     _channelId = 0;
     _selfSessionId = null;
@@ -1617,6 +1622,7 @@ class RtcCallService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _isDisposed = true;
     hangUp(remoteInitiated: false, notifyRemote: false);
     localRenderer.dispose();
     super.dispose();
