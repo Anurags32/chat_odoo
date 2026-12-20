@@ -5,9 +5,8 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/config/app_environment.dart';
 import '../../../../core/entitlements/premium_entitlement.dart';
-import '../../../../core/network/api_constants.dart';
-import '../../../../core/network/dio_client.dart';
 import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../../../firebase_options.dart';
@@ -15,6 +14,7 @@ import '../models/call_model.dart';
 import '../providers/call_provider.dart';
 import 'call_signaling_service.dart';
 import 'callkit_service.dart';
+import 'push_registration_manager.dart';
 
 bool _isCallNotification(Map<String, dynamic> data, RemoteNotification? notif) {
   final action = (data['action'] ?? data['type'] ?? data['event'] ?? '')
@@ -185,7 +185,9 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     id: notifId,
     title: senderName,
     body: messageText,
-    payload: data.isNotEmpty ? data : {'title': senderName, 'body': messageText},
+    payload: data.isNotEmpty
+        ? data
+        : {'title': senderName, 'body': messageText},
     avatarBase64: data['avatar'] as String?,
     groupName: cleanGroup,
     dedupKey: _buildDedupKey(message),
@@ -196,19 +198,28 @@ final pushNotificationServiceProvider = Provider<PushNotificationService>((
   ref,
 ) {
   final signaling = ref.watch(callSignalingServiceProvider);
-  return PushNotificationService(signaling);
+  final service = PushNotificationService(signaling);
+  ref.onDispose(() {
+    unawaited(service.dispose());
+  });
+  return service;
 });
 
 class PushNotificationService {
   // ignore: unused_field
   final CallSignalingService _signaling;
-  final DioClient _dioClient = DioClient.instance;
+  final PushRegistrationManager _registrationManager;
   bool _initialized = false;
-  StreamSubscription<String>? _registeredSub;
   StreamSubscription<RemoteMessage>? _onMessageSub;
   StreamSubscription<RemoteMessage>? _onOpenedSub;
 
-  PushNotificationService(this._signaling);
+  PushNotificationService(
+    this._signaling, {
+    PushRegistrationManager? registrationManager,
+  }) : _registrationManager =
+           registrationManager ?? PushRegistrationManager.shared;
+
+  PushRegistrationMode get registrationMode => _registrationManager.mode;
 
   Future<void> initialize({bool force = false}) async {
     if (_initialized && !force) return;
@@ -236,53 +247,8 @@ class PushNotificationService {
         sound: false,
       );
 
-      // 2. Request OS notification permissions
-      final settings = await messaging.requestPermission(
-        alert: true,
-        badge: true,
-        sound: true,
-        provisional: false,
-      );
-      if (kDebugMode) {
-        debugPrint(
-          '[Push] Authorization status: ${settings.authorizationStatus}',
-        );
-      }
-
-      // 3. Generate/fetch the actual FCM Registration Token (used by Odoo / Firebase Admin SDK)
-      // Note: In firebase_messaging 17.x, `register()`/`onRegistered` emits a 22-char
-      // Firebase Installation ID (FID), whereas standard Odoo FCM backends require
-      // the classic FCM registration token from `getToken()` / `onTokenRefresh`.
-      if (Platform.isIOS) {
-        try {
-          final apnsToken = await messaging.getAPNSToken();
-          if (kDebugMode) {
-            debugPrint(
-              '[FCM] iOS APNs Token: ${apnsToken != null ? "RECEIVED (${apnsToken.length} chars)" : "NULL (simulator or APNs not ready)"}',
-            );
-          }
-        } catch (e) {
-          if (kDebugMode) debugPrint('[FCM] getAPNSToken error: $e');
-        }
-      }
-
-      await fetchAndSyncFcmToken();
-
-      // Listen for future FCM token rotations
-      await _registeredSub?.cancel();
-      // ignore: deprecated_member_use
-      _registeredSub = messaging.onTokenRefresh.listen((newToken) async {
-        if (newToken.isEmpty) return;
-        if (kDebugMode) {
-          debugPrint('==================================================');
-          debugPrint('[FCM] Token Refreshed: $newToken');
-          debugPrint('==================================================');
-        }
-        await StorageService.instance.saveFcmToken(newToken);
-        await saveFcmTokenToDatabase(newToken);
-      });
-
-      // 4. Handle Foreground FCM Messages
+      // 2. Attach foreground & tap listeners before triggering registration.
+      // Handle Foreground FCM Messages
       await _onMessageSub?.cancel();
       _onMessageSub = FirebaseMessaging.onMessage.listen((
         RemoteMessage message,
@@ -339,7 +305,9 @@ class PushNotificationService {
           (data['partner_id'] ?? data['sender_id'])?.toString() ?? '',
         );
         final isGroup = NotificationService.isGroupPayload(data);
-        final cleanGroup = NotificationService.cleanGroupName(data['group_name']);
+        final cleanGroup = NotificationService.cleanGroupName(
+          data['group_name'],
+        );
         final convKey = isGroup
             ? 'grp_${channelId ?? 0}'
             : 'dm_${partnerId ?? 0}';
@@ -383,11 +351,16 @@ class PushNotificationService {
         NotificationService.handleNotificationPayload(message.data);
       });
 
-      // 6. Handle Terminated Launch Tap
+      // 5. Handle Terminated Launch Tap
       final initialMessage = await messaging.getInitialMessage();
       if (initialMessage != null) {
         NotificationService.handleNotificationPayload(initialMessage.data);
       }
+
+      // 6. Initialize centralized registration manager (attaches listeners
+      // once before calling register()/getToken(), avoids duplicate permission
+      // prompts, handles bounded iOS APNs wait, rotation, retries & sync).
+      await _registrationManager.initializeAndRegister(checkPermissions: true);
 
       _initialized = true;
     } catch (e) {
@@ -397,8 +370,8 @@ class PushNotificationService {
     }
   }
 
-  /// Explicitly fetch/generate the current FCM registration token, log it in
-  /// debug mode, persist it locally, and sync it to Odoo if logged in.
+  /// Trigger registration for the active mode (FID or legacy token) and sync
+  /// with backend when authenticated.
   Future<String?> fetchAndSyncFcmToken() async {
     try {
       if (Firebase.apps.isEmpty) {
@@ -406,83 +379,39 @@ class PushNotificationService {
           options: DefaultFirebaseOptions.currentPlatform,
         );
       }
-      // ignore: deprecated_member_use
-      final token = await FirebaseMessaging.instance.getToken();
-      if (token == null || token.isEmpty) {
-        if (kDebugMode) {
-          debugPrint('[FCM] WARNING: FirebaseMessaging.getToken() returned NULL/empty!');
-        }
-        return null;
-      }
-
-      if (kDebugMode) {
-        debugPrint('==================================================');
-        debugPrint('[FCM] Generated FCM Token (${token.length} chars):');
-        debugPrint('[FCM] $token');
-        debugPrint('==================================================');
-      }
-
-      await StorageService.instance.saveFcmToken(token);
-      await saveFcmTokenToDatabase(token);
-      return token;
+      return await _registrationManager.triggerRegistration();
     } catch (e) {
       if (kDebugMode) {
-        debugPrint('[FCM] ERROR generating FCM token: $e');
+        debugPrint('[FCM] ERROR triggering push registration: $e');
       }
       return null;
     }
   }
 
-  /// Sync FCM token to Odoo backend (`/api/save_fcm_token`) when logged in.
+  /// Sync an explicit push identifier to the Odoo backend (`/api/save_fcm_token`)
+  /// using the active build's identifier type.
   Future<bool> saveFcmTokenToDatabase(String token) async {
-    try {
-      final isLoggedIn = await StorageService.instance.isLoggedIn();
-      if (!isLoggedIn) {
-        if (kDebugMode) {
-          debugPrint(
-            '[FCM] User not logged in yet — token saved locally and will sync immediately after login.',
-          );
-        }
-        return false;
-      }
+    final result = await _registrationManager.syncExplicitIdentifier(
+      identifier: token,
+      type: _registrationManager.activeIdentifierType,
+      reason: 'service_call',
+    );
+    return result.isSuccess;
+  }
 
-      final endpoint = '${ApiConstants.baseUrl}${ApiConstants.saveFcmToken}';
-      if (kDebugMode) {
-        debugPrint('[FCM] Sending FCM token to: POST $endpoint');
-      }
+  /// Retry any pending push registration synchronization (e.g. after app resume
+  /// or connectivity recovery).
+  Future<void> retryPendingRegistrationSync() {
+    return _registrationManager.retryPendingSync();
+  }
 
-      final response = await _dioClient.post(
-        ApiConstants.saveFcmToken,
-        data: {'fcm_token': token},
-      );
-
-      if (kDebugMode) {
-        debugPrint(
-          '[FCM] POST /api/save_fcm_token -> HTTP ${response.statusCode} | response: ${response.data}',
-        );
-      }
-
-      if (response.statusCode == 200) {
-        final data = response.data;
-        if (data is Map &&
-            (data['success'] == true || data['status'] == 'success')) {
-          if (kDebugMode) {
-            debugPrint('[FCM] Token synced to Odoo backend successfully.');
-          }
-          return true;
-        }
-      }
-      if (kDebugMode) {
-        debugPrint(
-          '[FCM] Backend did not confirm success (HTTP ${response.statusCode}).',
-        );
-      }
-      return false;
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('[FCM] Could not sync token to backend: $e');
-      }
-      return false;
-    }
+  /// Cancel active notification and registration subscriptions cleanly.
+  Future<void> dispose() async {
+    await _onMessageSub?.cancel();
+    await _onOpenedSub?.cancel();
+    _onMessageSub = null;
+    _onOpenedSub = null;
+    _initialized = false;
+    await _registrationManager.dispose();
   }
 }

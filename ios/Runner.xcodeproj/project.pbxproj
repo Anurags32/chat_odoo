@@ -201,6 +201,7 @@
 				97C146EC1CF9000F007C117D /* Resources */,
 				9705A1C41CF9048500538489 /* Embed Frameworks */,
 				3B06AD1E1E4923F5004D2608 /* Thin Binary */,
+				A1F0C1D02E91000100F1D001 /* Sync FCM FID Flag */,
 				8ADF6A7009F96A1A615D7FD7 /* [CP] Embed Pods Frameworks */,
 				744C7EB51B52CB466E57B4D5 /* [CP] Copy Pods Resources */,
 			);
@@ -361,6 +362,21 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "/bin/sh \"$FLUTTER_ROOT/packages/flutter_tools/bin/xcode_backend.sh\" build";
+		};
+		A1F0C1D02E91000100F1D001 /* Sync FCM FID Flag */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Sync FCM FID Flag";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"$SRCROOT/scripts/sync_fcm_fid_flag.sh\"";
 		};
 		DDDE5A83A59E356F148E5000 /* [CP] Check Pods Manifest.lock */ = {
 			isa = PBXShellScriptBuildPhase;

@@ -11,6 +11,7 @@ import 'core/network/odoo_bus_service.dart';
 import 'core/router/app_router.dart';
 import 'core/security/app_lock_provider.dart';
 import 'core/security/app_lock_screen.dart';
+import 'core/services/connectivity_service.dart';
 import 'core/services/notification_service.dart';
 import 'core/storage/storage_service.dart';
 import 'core/theme/app_theme.dart';
@@ -18,6 +19,7 @@ import 'core/theme/theme_provider.dart';
 import 'features/auth/data/providers/auth_api_provider.dart';
 import 'features/call/data/services/callkit_service.dart';
 import 'features/call/data/services/push_notification_service.dart';
+import 'features/call/data/services/push_registration_manager.dart';
 import 'features/call/presentation/pages/incoming_call_dialog.dart';
 import 'features/chat/data/providers/conversations_provider.dart';
 import 'firebase_options.dart';
@@ -73,6 +75,7 @@ class _MyAppState extends ConsumerState<MyApp> with WidgetsBindingObserver {
 
     _sessionSub = SessionEvents.onSessionExpired.listen((_) async {
       ref.read(appLockProvider.notifier).onUserLoggedOut();
+      await PushRegistrationManager.shared.onSessionExpired();
       await StorageService.instance.clearAll();
       await OdooBusService.instance.disconnect();
       AppRouter.router.go(AppRouter.login);
@@ -111,6 +114,13 @@ class _MyAppState extends ConsumerState<MyApp> with WidgetsBindingObserver {
         .onLifecycleChanged(state, isLoggedInOverride: hasSessionSync);
 
     if (state == AppLifecycleState.resumed) {
+      if (hasSessionSync) {
+        unawaited(
+          ref
+              .read(pushNotificationServiceProvider)
+              .retryPendingRegistrationSync(),
+        );
+      }
       StorageService.instance.getSessionCookie().then((cookie) {
         if (cookie != null && cookie.isNotEmpty) {
           if (OdooBusService.instance.status != BusStatus.connected) {
@@ -136,6 +146,16 @@ class _MyAppState extends ConsumerState<MyApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final themeMode = ref.watch(themeModeProvider);
+
+    ref.listen<NetworkStatus>(connectivityProvider, (previous, next) {
+      if (previous == NetworkStatus.offline && next == NetworkStatus.online) {
+        unawaited(
+          ref
+              .read(pushNotificationServiceProvider)
+              .retryPendingRegistrationSync(),
+        );
+      }
+    });
 
     return MaterialApp.router(
       title: 'Virupaksh IT Solution',

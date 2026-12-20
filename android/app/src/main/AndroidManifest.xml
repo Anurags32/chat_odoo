@@ -67,6 +67,11 @@
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
             android:resource="@mipmap/ic_launcher" />
+        <!-- FID registration mode (must match Dart USE_FCM_FID). Defaults to false
+             until Odoo backend confirms FID support. -->
+        <meta-data
+            android:name="firebase_messaging_installation_id_enabled"
+            android:value="${firebaseMessagingInstallationIdEnabled}" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

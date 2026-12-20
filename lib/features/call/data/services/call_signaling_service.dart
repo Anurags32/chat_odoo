@@ -5,6 +5,7 @@ import '../../../../core/network/api_constants.dart';
 import '../models/call_model.dart';
 import '../models/ice_server_model.dart';
 import '../../../../core/storage/storage_service.dart';
+import 'push_registration_manager.dart';
 
 class CallSignalingService {
   final DioClient _dio = DioClient.instance;
@@ -20,37 +21,48 @@ class CallSignalingService {
       final result = _unwrapResult(response.data);
       if (result != null && result['ice_servers'] is List) {
         final list = result['ice_servers'] as List;
-        return list.map((item) => IceServerModel.fromJson(item as Map<String, dynamic>)).toList();
+        return list
+            .map(
+              (item) => IceServerModel.fromJson(item as Map<String, dynamic>),
+            )
+            .toList();
       }
     } catch (e) {
-      debugPrint('[Signaling] Failed to fetch ICE servers: $e. Falling back to default STUN.');
+      debugPrint(
+        '[Signaling] Failed to fetch ICE servers: $e. Falling back to default STUN.',
+      );
     }
 
     // Default fallback public STUN
     return [
-      IceServerModel(urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302']),
+      IceServerModel(
+        urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'],
+      ),
     ];
   }
 
-  /// Register FCM / APNs VoIP push token
+  /// Register FCM / FID or APNs VoIP push identifier.
   Future<bool> registerDevice({
     required String platform,
     String? deviceId,
     String? fcmToken,
     String? voipToken,
+    PushIdentifierType? identifierType,
   }) async {
     if (fcmToken != null && fcmToken.isNotEmpty) {
-      try {
-        final response = await _dio.post(
-          ApiConstants.saveFcmToken,
-          data: {'fcm_token': fcmToken},
+      final type =
+          identifierType ?? PushRegistrationManager.shared.activeIdentifierType;
+      final result = await PushRegistrationManager.uploadIdentifierWithDio(
+        dioClient: _dio,
+        identifier: fcmToken,
+        type: type,
+      );
+      if (!result.isSuccess) {
+        debugPrint(
+          '[Signaling] Failed to register push identifier (${type.storageValue}): ${result.message}',
         );
-        final data = response.data;
-        return data is Map && (data['success'] == true || data['status'] == 'success');
-      } catch (e) {
-        debugPrint('[Signaling] Failed to register FCM token with database: $e');
-        return false;
       }
+      return result.isSuccess;
     }
     return true;
   }
@@ -188,11 +200,7 @@ class CallSignalingService {
         ApiConstants.webrtcSignal,
         data: {
           'jsonrpc': '2.0',
-          'params': {
-            'call_id': callId,
-            'type': type,
-            'payload': payload,
-          },
+          'params': {'call_id': callId, 'type': type, 'payload': payload},
         },
       );
       final result = _unwrapResult(response.data);
@@ -214,9 +222,7 @@ class CallSignalingService {
     try {
       final response = await _dio.post(
         ApiConstants.webrtcCallHistory,
-        options: Options(
-          validateStatus: (status) => true,
-        ),
+        options: Options(validateStatus: (status) => true),
         data: {
           'jsonrpc': '2.0',
           'params': {'limit': limit, 'offset': offset},
@@ -227,7 +233,9 @@ class CallSignalingService {
         final result = _unwrapResult(response.data);
         if (result != null && result['calls'] is List) {
           final list = result['calls'] as List;
-          final remote = list.map((item) => CallModel.fromJson(item as Map<String, dynamic>)).toList();
+          final remote = list
+              .map((item) => CallModel.fromJson(item as Map<String, dynamic>))
+              .toList();
           if (remote.isNotEmpty) {
             return remote;
           }

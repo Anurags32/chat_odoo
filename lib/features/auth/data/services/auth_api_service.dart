@@ -1,6 +1,6 @@
+import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:firebase_core/firebase_core.dart';
-import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import '../../../../core/config/app_environment.dart';
 import '../../../../core/network/api_constants.dart';
@@ -11,6 +11,7 @@ import '../../../../core/network/dio_client.dart';
 import '../../../../core/network/odoo_bus_service.dart';
 import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/storage_service.dart';
+import '../../../call/data/services/push_registration_manager.dart';
 import '../../../chat/data/services/attachment_service.dart';
 import '../../domain/models/api_user_model.dart';
 import '../../domain/models/login_response.dart';
@@ -18,10 +19,16 @@ import '../../domain/models/login_response.dart';
 class AuthApiService {
   final DioClient _dioClient;
   final StorageService _storageService;
+  final PushRegistrationManager _pushRegistrationManager;
 
-  AuthApiService({DioClient? dioClient, StorageService? storageService})
-    : _dioClient = dioClient ?? DioClient.instance,
-      _storageService = storageService ?? StorageService.instance {
+  AuthApiService({
+    DioClient? dioClient,
+    StorageService? storageService,
+    PushRegistrationManager? pushRegistrationManager,
+  }) : _dioClient = dioClient ?? DioClient.instance,
+       _storageService = storageService ?? StorageService.instance,
+       _pushRegistrationManager =
+           pushRegistrationManager ?? PushRegistrationManager.shared {
     // Register silent re-auth handler for expired tokens / cookies
     AuthInterceptor.onAttemptRefresh = refreshSession;
   }
@@ -91,53 +98,15 @@ class AuthApiService {
         // Step 1b: Connect to Odoo WebSocket Bus
         OdooBusService.instance.connect();
 
-        // Step 2: Ensure FCM token is generated and synced with backend (/api/save_fcm_token)
-        var fcmToken = await _storageService.getFcmToken();
-        if (fcmToken == null || fcmToken.isEmpty) {
-          try {
-            if (Firebase.apps.isNotEmpty) {
-              // ignore: deprecated_member_use
-              fcmToken = await FirebaseMessaging.instance.getToken();
-              if (fcmToken != null && fcmToken.isNotEmpty) {
-                await _storageService.saveFcmToken(fcmToken);
-                if (kDebugMode) {
-                  debugPrint('==================================================');
-                  debugPrint('[FCM] Generated on Login (${fcmToken.length} chars):');
-                  debugPrint('[FCM] $fcmToken');
-                  debugPrint('==================================================');
-                }
-              }
-            }
-          } catch (e) {
-            if (kDebugMode) {
-              debugPrint('[FCM] Could not generate FCM token on login: $e');
-            }
-          }
-        }
-
-        if (fcmToken != null && fcmToken.isNotEmpty) {
-          try {
-            if (kDebugMode) {
-              debugPrint(
-                '[FCM] Syncing FCM token on login -> POST ${ApiConstants.baseUrl}${ApiConstants.saveFcmToken}',
-              );
-            }
-            final fcmResp = await _dioClient.post(
-              ApiConstants.saveFcmToken,
-              data: {'fcm_token': fcmToken},
-            );
-            if (kDebugMode) {
-              debugPrint(
-                '[FCM] Login sync response -> HTTP ${fcmResp.statusCode} | body: ${fcmResp.data}',
-              );
-            }
-          } catch (e) {
-            if (kDebugMode) {
-              debugPrint('[Auth] Could not sync FCM token on login: $e');
-            }
-          }
-        } else if (kDebugMode) {
-          debugPrint('[FCM] WARNING: No FCM token available to send after login.');
+        // Step 2: Synchronize pending/current push registration (FID or legacy
+        // token per build mode) with the authenticated user account without
+        // blocking login completion on push/network hiccups.
+        if (Firebase.apps.isNotEmpty) {
+          unawaited(
+            _pushRegistrationManager.onUserLoggedIn(
+              userId: loginResponse.userId,
+            ),
+          );
         }
 
         return ApiResponse.success(
@@ -209,6 +178,9 @@ class AuthApiService {
   // Logout
   Future<ApiResponse<void>> logout() async {
     try {
+      // Invalidate any in-flight push syncs immediately so a stale response
+      // cannot restore the previous account mapping during or after logout.
+      await _pushRegistrationManager.cancelPendingSyncAndClearUserState();
       await OdooBusService.instance.disconnect();
       try {
         await NotificationService.instance.cancelAll();
@@ -226,6 +198,7 @@ class AuthApiService {
         );
       } catch (_) {}
 
+      await _pushRegistrationManager.finalizeLogoutUnregister();
       await _storageService.clearAll();
 
       if (response.statusCode == 200) {
@@ -461,14 +434,18 @@ class AuthApiService {
     return null;
   }
 
-  // Save FCM Token to backend database
+  // Save FCM token / FID to backend database using active build payload contract
   Future<ApiResponse<Map<String, dynamic>>> saveFcmToken(
     String fcmToken,
   ) async {
     try {
+      final payload = buildPushRegistrationPayload(
+        identifier: fcmToken,
+        type: _pushRegistrationManager.activeIdentifierType,
+      );
       final response = await _dioClient.post(
         ApiConstants.saveFcmToken,
-        data: {'fcm_token': fcmToken},
+        data: payload,
       );
 
       if (response.statusCode == 200 && response.data is Map<String, dynamic>) {

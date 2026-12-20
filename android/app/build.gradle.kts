@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     // START: FlutterFire Configuration
@@ -32,6 +34,34 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+
+        // Keep Android firebase_messaging_installation_id_enabled strictly in sync
+        // with Dart `--dart-define=USE_FCM_FID=true|false` (or `-PfcmFidEnabled=true|false`).
+        // Defaults to false until Odoo backend confirms FID support.
+        val fcmFidEnabled: Boolean = run {
+            val gradleOverride =
+                project.findProperty("fcmFidEnabled")?.toString()?.trim()?.lowercase()
+            if (gradleOverride == "true" || gradleOverride == "false") {
+                return@run gradleOverride.toBoolean()
+            }
+            val dartDefinesProp = project.findProperty("dart-defines")?.toString().orEmpty()
+            if (dartDefinesProp.isNotBlank()) {
+                for (entry in dartDefinesProp.split(",")) {
+                    val decoded = runCatching {
+                        String(Base64.getDecoder().decode(entry.trim()), Charsets.UTF_8)
+                    }.getOrNull() ?: continue
+                    if (decoded.startsWith("USE_FCM_FID=")) {
+                        return@run decoded
+                            .substringAfter("USE_FCM_FID=")
+                            .trim()
+                            .equals("true", ignoreCase = true)
+                    }
+                }
+            }
+            false
+        }
+        manifestPlaceholders["firebaseMessagingInstallationIdEnabled"] =
+            fcmFidEnabled.toString()
     }
 
     buildTypes {

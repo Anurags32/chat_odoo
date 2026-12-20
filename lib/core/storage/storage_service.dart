@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../config/app_environment.dart';
 
 class StorageService {
   static StorageService? _instance;
@@ -23,9 +24,17 @@ class StorageService {
     return _instance!;
   }
 
+  // Retired ngrok default hosts that should auto-migrate to the active
+  // configured default backend URL when found in cached device storage.
+  static const Set<String> _retiredDefaultServerHosts = {
+    'sanitizer-marsupial-delegator.ngrok-free.dev',
+    '9da9-117-222-140-113.ngrok-free.app',
+  };
+
   static Future<void> init() async {
     _preferences = await SharedPreferences.getInstance();
     await _migrateLegacyPlaintextSecrets();
+    await _migrateRetiredDefaultServerUrl();
     await _hydrateSecureCache();
   }
 
@@ -37,7 +46,36 @@ class StorageService {
       _preferences ??= await SharedPreferences.getInstance();
       await _preferences?.reload();
     } catch (_) {}
+    await _migrateRetiredDefaultServerUrl();
     await _hydrateSecureCache();
+  }
+
+  static bool _isRetiredDefaultServerUrl(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return false;
+    final uri = Uri.tryParse(raw.trim());
+    final host = uri?.host.toLowerCase();
+    return host != null && _retiredDefaultServerHosts.contains(host);
+  }
+
+  /// Replace retired default ngrok URLs cached in device storage without
+  /// touching custom user-configured server URLs.
+  static Future<void> _migrateRetiredDefaultServerUrl() async {
+    final target = AppEnvironmentConfig.current.baseUrl.trim();
+    if (target.isEmpty) return;
+
+    try {
+      final secureUrl = await _secureStorage.read(key: _serverUrlKey);
+      if (_isRetiredDefaultServerUrl(secureUrl)) {
+        await _secureStorage.write(key: _serverUrlKey, value: target);
+      }
+    } catch (_) {}
+
+    try {
+      final prefsUrl = _preferences?.getString(_serverUrlKey);
+      if (_isRetiredDefaultServerUrl(prefsUrl)) {
+        await _preferences?.setString(_serverUrlKey, target);
+      }
+    } catch (_) {}
   }
 
   /// One-time migration: move any legacy plaintext secrets out of
@@ -95,6 +133,13 @@ class StorageService {
   static const String _userAvatarKey = 'user_avatar';
   static const String _expiryTimeKey = 'expiry_time';
   static const String _fcmTokenKey = 'fcm_device_token';
+  static const String _pushFidKey = 'fcm_installation_id';
+  static const String _pushIdentifierTypeKey = 'push_identifier_type';
+  static const String _pushSyncedIdentifierKey = 'push_synced_identifier';
+  static const String _pushSyncedTypeKey = 'push_synced_identifier_type';
+  static const String _pushSyncedUserIdKey = 'push_synced_user_id';
+  static const String _pushSyncedAtMsKey = 'push_synced_at_ms';
+  static const String _pushSyncPendingKey = 'push_sync_pending';
   static const String _onboardingCompleteKey = 'onboarding_complete';
   static const String _isDarkModeKey = 'is_dark_mode';
   static const String _themeModeKey = 'theme_mode_pref';
@@ -241,15 +286,103 @@ class StorageService {
 
   String? getTokenSync() => _cachedToken;
 
-  // ── FCM Token ────────────────────────────────────────────────────────────
+  // ── FCM Token & FID Push Registration Metadata ───────────────────────────
+  /// Persist legacy FCM registration token in its dedicated key.
   Future<bool> saveFcmToken(String token) async {
     final prefs = await _ensurePrefs();
     return await prefs?.setString(_fcmTokenKey, token) ?? false;
   }
 
+  /// Read legacy FCM registration token (never mixed with FID storage).
   Future<String?> getFcmToken() async {
     final prefs = await _ensurePrefs();
     return prefs?.getString(_fcmTokenKey);
+  }
+
+  /// Persist registered Firebase Installation ID (FID) in its dedicated key.
+  Future<bool> savePushFid(String fid) async {
+    final prefs = await _ensurePrefs();
+    return await prefs?.setString(_pushFidKey, fid) ?? false;
+  }
+
+  /// Read registered Firebase Installation ID (FID) (never mixed with legacy token).
+  Future<String?> getPushFid() async {
+    final prefs = await _ensurePrefs();
+    return prefs?.getString(_pushFidKey);
+  }
+
+  /// Record explicit identifier type (`'fcm_token'` or `'fid'`).
+  Future<bool> savePushIdentifierType(String type) async {
+    final prefs = await _ensurePrefs();
+    return await prefs?.setString(_pushIdentifierTypeKey, type) ?? false;
+  }
+
+  Future<String?> getPushIdentifierType() async {
+    final prefs = await _ensurePrefs();
+    return prefs?.getString(_pushIdentifierTypeKey);
+  }
+
+  /// Mark a push identifier as successfully synchronized for [userId].
+  Future<void> savePushSyncSuccess({
+    required String identifier,
+    required String identifierType,
+    required int userId,
+    required int syncedAtMs,
+  }) async {
+    final prefs = await _ensurePrefs();
+    if (prefs == null) return;
+    await Future.wait([
+      prefs.setString(_pushSyncedIdentifierKey, identifier),
+      prefs.setString(_pushSyncedTypeKey, identifierType),
+      prefs.setInt(_pushSyncedUserIdKey, userId),
+      prefs.setInt(_pushSyncedAtMsKey, syncedAtMs),
+      prefs.setBool(_pushSyncPendingKey, false),
+    ]);
+  }
+
+  Future<void> setPushSyncPending(bool pending) async {
+    final prefs = await _ensurePrefs();
+    await prefs?.setBool(_pushSyncPendingKey, pending);
+  }
+
+  Future<bool> isPushSyncPending() async {
+    final prefs = await _ensurePrefs();
+    return prefs?.getBool(_pushSyncPendingKey) ?? false;
+  }
+
+  Future<String?> getPushSyncedIdentifier() async {
+    final prefs = await _ensurePrefs();
+    return prefs?.getString(_pushSyncedIdentifierKey);
+  }
+
+  Future<String?> getPushSyncedIdentifierType() async {
+    final prefs = await _ensurePrefs();
+    return prefs?.getString(_pushSyncedTypeKey);
+  }
+
+  Future<int?> getPushSyncedUserId() async {
+    final prefs = await _ensurePrefs();
+    return prefs?.getInt(_pushSyncedUserIdKey);
+  }
+
+  Future<int?> getPushSyncedAtMs() async {
+    final prefs = await _ensurePrefs();
+    return prefs?.getInt(_pushSyncedAtMsKey);
+  }
+
+  /// Clear user-scoped push synchronization metadata (e.g. on logout,
+  /// session expiration, or unregister) while preserving device-level
+  /// identifiers so the next login re-synchronizes to the new account.
+  Future<void> clearPushSyncMetadata({bool markPending = true}) async {
+    final prefs = await _ensurePrefs();
+    if (prefs == null) return;
+    await Future.wait([
+      prefs.remove(_pushSyncedIdentifierKey),
+      prefs.remove(_pushSyncedTypeKey),
+      prefs.remove(_pushSyncedUserIdKey),
+      prefs.remove(_pushSyncedAtMsKey),
+      prefs.setBool(_pushSyncPendingKey, markPending),
+    ]);
   }
 
   // ── User Data ────────────────────────────────────────────────────────────
@@ -300,6 +433,7 @@ class StorageService {
     final prefs = await _ensurePrefs();
     return await prefs?.setInt(_partnerIdKey, partnerId) ?? false;
   }
+
   Future<String?> getUserAvatar() async =>
       (await _ensurePrefs())?.getString(_userAvatarKey);
   Future<String?> getExpiryTime() async =>
@@ -398,9 +532,7 @@ class StorageService {
     if (raw == null || raw.isEmpty) return {};
     try {
       final map = jsonDecode(raw) as Map<String, dynamic>;
-      return map.map(
-        (k, v) => MapEntry(k, (v as Map).cast<String, dynamic>()),
-      );
+      return map.map((k, v) => MapEntry(k, (v as Map).cast<String, dynamic>()));
     } catch (_) {
       return {};
     }
@@ -459,7 +591,8 @@ class StorageService {
     final prefs = await _ensurePrefs();
     if (prefs == null) return false;
     await prefs.reload();
-    final list = prefs.getStringList(_notifiedMessageIdsKey) ?? const <String>[];
+    final list =
+        prefs.getStringList(_notifiedMessageIdsKey) ?? const <String>[];
     return list.contains(dedupId);
   }
 
@@ -587,7 +720,9 @@ class StorageService {
   }
 
   Future<List<dynamic>?> getCachedMessages(int keyId) async {
-    final raw = (await _ensurePrefs())?.getString('$_cachedMessagesPrefix$keyId');
+    final raw = (await _ensurePrefs())?.getString(
+      '$_cachedMessagesPrefix$keyId',
+    );
     if (raw == null || raw.isEmpty) return null;
     try {
       return jsonDecode(raw) as List<dynamic>;
@@ -626,7 +761,9 @@ class StorageService {
   }
 
   Future<void> clearCachedGroupMessages(int channelId) async {
-    await (await _ensurePrefs())?.remove('$_cachedGroupMessagesPrefix$channelId');
+    await (await _ensurePrefs())?.remove(
+      '$_cachedGroupMessagesPrefix$channelId',
+    );
   }
 
   /// Local-only Clear Chat watermark: messages with `id <= watermark` are hidden
@@ -639,7 +776,8 @@ class StorageService {
   }
 
   Future<int> getChannelClearedBeforeId(int channelId) async {
-    return (await _ensurePrefs())?.getInt('chat_cleared_before_$channelId') ?? 0;
+    return (await _ensurePrefs())?.getInt('chat_cleared_before_$channelId') ??
+        0;
   }
 
   // ── Call History Caching ──────────────────────────────────────────────────
@@ -676,6 +814,8 @@ class StorageService {
     final isDark = await isDarkMode();
     final themeMode = await getThemeModePreference();
     final savedFcmToken = await getFcmToken();
+    final savedPushFid = await getPushFid();
+    final savedPushType = await getPushIdentifierType();
 
     _cachedToken = null;
     _cachedSessionCookie = null;
@@ -687,12 +827,26 @@ class StorageService {
     final prefs = await _ensurePrefs();
     final success = await prefs?.clear() ?? true;
 
-    // Retain non-auth device preferences, device FCM token & server endpoint
+    // Retain non-auth device preferences, device push identifiers & server endpoint.
+    // User-scoped sync metadata is intentionally NOT restored so the next account
+    // signing in on this device always re-synchronizes its push mapping.
     await setOnboardingComplete(onboardingDone);
     await setDarkMode(isDark);
     await setThemeModePreference(themeMode);
     if (savedFcmToken != null && savedFcmToken.isNotEmpty) {
       await saveFcmToken(savedFcmToken);
+    }
+    if (savedPushFid != null && savedPushFid.isNotEmpty) {
+      await savePushFid(savedPushFid);
+    }
+    if (savedPushType != null && savedPushType.isNotEmpty) {
+      await savePushIdentifierType(savedPushType);
+    }
+    final hasDeviceIdentifier =
+        (savedFcmToken != null && savedFcmToken.isNotEmpty) ||
+        (savedPushFid != null && savedPushFid.isNotEmpty);
+    if (hasDeviceIdentifier) {
+      await setPushSyncPending(true);
     }
     if (preserveServerConfig && savedServer != null && savedServer.isNotEmpty) {
       await saveServerConfig(serverUrl: savedServer, database: savedDb ?? '');
